@@ -45,7 +45,7 @@ UNIT_DIR="${HY2_UNIT_DIR:-/etc/systemd/system}"
 HY_BIN="${HY2_HY_BIN:-/usr/local/bin/hysteria}"
 XRAY_BIN="${HY2_XRAY_BIN:-/usr/local/bin/xray}"
 WGCF_BIN="${HY2_WGCF_BIN:-/usr/local/bin/wgcf}"
-HY_USER=hysteria
+HY_USER="${HY2_USER:-hysteria}"
 
 PORT_DIRECT=443
 PORT_WARP=4443
