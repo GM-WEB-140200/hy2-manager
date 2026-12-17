@@ -621,7 +621,15 @@ SYSTEMCTL_MODE=ok
 if rollback_bins >/dev/null 2>&1; then echo "G_OK"; else echo "G_FAIL: исправный restart был признан ошибкой"; fi
 EOF
 bash "$SB/rbt.sh" > "$SB/rbt.out" 2>&1
-if grep -q '^A_OK
+if grep -q '^A_OK$' "$SB/rbt.out" &&
+   grep -q '^B_OK$' "$SB/rbt.out" &&
+   grep -q '^D_OK$' "$SB/rbt.out" &&
+   grep -q '^C_OK$' "$SB/rbt.out" &&
+   grep -q '^E_OK$' "$SB/rbt.out" &&
+   grep -q '^F_OK$' "$SB/rbt.out" &&
+   grep -q '^G_OK$' "$SB/rbt.out" &&
+   ! grep -q 'FAIL' "$SB/rbt.out"; then
+  ok "rollback_bins: восстановление файлов + ошибки restart/inactive + успешный restart проверены"
 else
   bad "rollback_bins ведёт себя неверно:"
   sed 's/^/    /' "$SB/rbt.out"
