@@ -2555,11 +2555,33 @@ rollback_bins(){
     return 1
   fi
   record_versions
-  local svc
+  local svc restart_failed="" inactive_failed=""
+  local -a enabled_svcs=()
+  # Перезапуск каждой включённой службы обязателен: не прячем ошибки
+  # systemctl restart за || true, иначе restore_bins сообщит ложный успех.
   for svc in hy2-direct xray-warp hy2-warp hy2-upstream hy2-cascade; do
-    systemctl is-enabled "$svc" >/dev/null 2>&1 && systemctl restart "$svc" || true
+    if systemctl is-enabled "$svc" >/dev/null 2>&1; then
+      enabled_svcs+=("$svc")
+      if ! systemctl restart "$svc"; then
+        err "не удалось перезапустить службу $svc после отката"
+        restart_failed="$restart_failed $svc"
+      fi
+    fi
   done
   sleep 3
+  # Даже успешный код restart недостаточен: убеждаемся, что unit остался active.
+  for svc in "${enabled_svcs[@]}"; do
+    if ! systemctl is-active --quiet "$svc"; then
+      err "служба $svc не активна после отката"
+      inactive_failed="$inactive_failed $svc"
+    fi
+  done
+  if [ -n "$restart_failed" ] || [ -n "$inactive_failed" ]; then
+    err "Откат бинарников выполнен, но запуск служб НЕ подтверждён."
+    [ -z "$restart_failed" ] || err "Ошибки restart:$restart_failed"
+    [ -z "$inactive_failed" ] || err "Неактивны:$inactive_failed"
+    return 1
+  fi
   return 0
 }
 
