@@ -602,7 +602,7 @@ make_good_set(){
   rm -rf "$B/bin"; mkdir -p "$B/bin"
   for n in hysteria xray wgcf; do
     mk_new "$n"
-    printf '#!/bin/sh\\necho old-%s\\n' "$n" > "$B/bin/$n.prev"
+    printf '#!/bin/sh\necho old-%s\n' "$n" > "$B/bin/$n.prev"
     chmod 755 "$B/bin/$n.prev"
   done
 }
