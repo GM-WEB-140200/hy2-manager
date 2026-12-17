@@ -41,7 +41,7 @@ jobs:
           ! grep -q '^HY2PY_EOF$' "$tmpd/hy2.py"
 
       - name: "run_tests.sh (самотест: парсер URI, генераторы, права, argv-гигиена)"
-        run: bash tests/run_tests.sh
+        run: sudo -E bash tests/run_tests.sh
 
       - name: "full_test.sh (песочница: все конфиги, юниты, изоляция)"
-        run: bash tests/full_test.sh
+        run: sudo -E bash tests/full_test.sh
