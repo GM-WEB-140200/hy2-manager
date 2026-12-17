@@ -186,6 +186,20 @@ sudo hy2-manager status                # сводка
 
 (*) shellcheck, если установлен: `apt install shellcheck`.
 
+Автоматические тесты (репозиторий):
+
+```bash
+bash tests/run_tests.sh    # bash -n, shellcheck, selftest (ищет корень сам)
+bash tests/full_test.sh    # полный прогон в песочнице /tmp: генерация всех
+                           # конфигов, юниты, права, реальные бинарники
+                           # hysteria/xray (если скачаются), контроль изоляции
+```
+
+`full_test.sh` ничего не меняет в системе: все пути переопределяются через
+`HY2_BASE`/`HY2_UNIT_DIR`/`HY2_LIB_DIR`, системные каталоги в начале и в конце
+сравниваются, песочница удаляется. На каждый push в репозитории эти же проверки
+запускает GitHub Actions (`.github/workflows/ci.yml`).
+
 Фактические результаты последнего прогона в Linux — в `TESTS.md`.
 
 Ожидаемые результаты `check-all`:

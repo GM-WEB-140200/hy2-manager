@@ -28,21 +28,23 @@ set -Eeuo pipefail
 umask 077
 
 # ----------------------------------------------------------------------------
-#  Константы
+#  Константы (пути можно переопределить переменными HY2_* — используется
+#  полным тестом для работы в песочнице, не трогая реальную систему)
 # ----------------------------------------------------------------------------
-BASE=/etc/hysteria
+BASE="${HY2_BASE:-/etc/hysteria}"
 STATE_FILE="$BASE/manager.conf"
 USERS_DIR="$BASE/users"
 TLS_DIR="$BASE/tls"
 WARP_DIR="$BASE/warp"
 CASCADE_DIR="$BASE/cascade"
-BACKUP_DIR=/var/backups/hy2-manager
-LIB_DIR=/usr/local/lib/hy2-manager
-SELF_BIN=/usr/local/bin/hy2-manager
+BACKUP_DIR="${HY2_BACKUP_DIR:-/var/backups/hy2-manager}"
+LIB_DIR="${HY2_LIB_DIR:-/usr/local/lib/hy2-manager}"
+SELF_BIN="${HY2_SELF_BIN:-/usr/local/bin/hy2-manager}"
+UNIT_DIR="${HY2_UNIT_DIR:-/etc/systemd/system}"
 
-HY_BIN=/usr/local/bin/hysteria
-XRAY_BIN=/usr/local/bin/xray
-WGCF_BIN=/usr/local/bin/wgcf
+HY_BIN="${HY2_HY_BIN:-/usr/local/bin/hysteria}"
+XRAY_BIN="${HY2_XRAY_BIN:-/usr/local/bin/xray}"
+WGCF_BIN="${HY2_WGCF_BIN:-/usr/local/bin/wgcf}"
 HY_USER=hysteria
 
 PORT_DIRECT=443
@@ -332,9 +334,17 @@ def gen_client(spec):
         tls["pinSHA256"] = spec["pin_sha256"]
     cfg = {"server": spec["server"], "auth": spec["auth"], "tls": tls}
     if spec.get("obfs"):
-        # тип обфускации передаётся как есть (salamander, gecko, ...) —
-        # подмена типа недопустима, иначе upstream не примет соединение
-        cfg["obfs"] = {"type": spec["obfs"], "password": spec.get("obfs_password", "")}
+        # официальная структура Hysteria 2: obfs.<type>.password (вложенный
+        # блок называется так же, как type: salamander или gecko).
+        # Тип передаётся как есть — подмена gecko на salamander недопустима,
+        # иначе upstream не примет соединение. Неизвестный тип — ошибка:
+        # заведомо нерабочее подключение не создаём (fail-closed).
+        t = str(spec["obfs"])
+        if t not in ("salamander", "gecko"):
+            raise SystemExit(
+                "obfs.type %r не поддерживается (ожидается salamander или gecko) "
+                "— конфиг не создан" % t)
+        cfg["obfs"] = {"type": t, t: {"password": spec.get("obfs_password", "")}}
     s5 = {"listen": spec.get("socks_listen", "127.0.0.1:1080")}
     if spec.get("socks_user"):
         s5["username"] = spec["socks_user"]
@@ -388,10 +398,16 @@ def gen_client_from_user(spec):
 
 def gen_xray(spec):
     """Xray: SOCKS5 127.0.0.1:<port> -> WireGuard (Cloudflare WARP).
-    Единственный outbound => fail-closed. DNS-запросы Xray (remoteDNS) идут
-    через туннель (1.1.1.1 внутри WARP), queryStrategy UseIPv4 — на серверах
-    без IPv6 DNS не пытается уходить в нерабочий IPv6. Утечки DNS на прямое
-    соединение нет."""
+    Единственный outbound => fail-closed. remoteDNS внутри WireGuard
+    outbound: доменные цели резолвятся DNS-запросами, которые идут
+    ПРЯМО ЧЕРЕЗ ТУННЕЛЬ. Имя поля проверено по исходнику Xray-core
+    (infra/conf/wireguard.go: DNS []string `json:"remoteDNS"`;
+    proxy/wireguard/client.go: dns := conf.DNS -> CreateNetTUN(..., dnses, ...),
+    т.е. серверы remoteDNS передаются в виртуальный TUN туннеля).
+    Неизвестные поля Xray молча игнорирует, поэтому опечатка вида
+    "dnsServers" дала бы утечку DNS на системный резолвер. IPv4-сервер
+    (1.1.1.1) — на машинах без рабочего IPv6; queryStrategy не задан,
+    т.к. DNS обрабатывается самим outbound'ом, а не встроенным DNS Xray."""
     wg_settings = {
         "secretKey": spec["private_key"],
         "address": [a for a in str(spec["addresses"]).split(",") if a],
@@ -401,6 +417,13 @@ def gen_xray(spec):
             "allowedIPs": ["0.0.0.0/0", "::/0"],
         }],
         "mtu": int(spec.get("mtu", 1280)),
+        # явный remoteDNS: резолвер внутри туннеля, не системный DNS VPS
+        # (именно remoteDNS: json-тег поля DNS в infra/conf/wireguard.go)
+        "remoteDNS": ["1.1.1.1"],
+        # пользовательский netstack (gVisor) вместо /dev/net/tun: службы идут
+        # от непривилегированного пользователя hysteria, а на LXC/OpenVZ
+        # /dev/net/tun часто отсутствует. noKernelTun работает везде.
+        "noKernelTun": True,
     }
     if spec.get("reserved"):
         # reserved-байты из client_id WARP — без них Cloudflare может
@@ -408,10 +431,6 @@ def gen_xray(spec):
         wg_settings["reserved"] = [int(x) for x in str(spec["reserved"]).split(",") if x.strip()]
     cfg = {
         "log": {"loglevel": "warning"},
-        "dns": {
-            "servers": ["1.1.1.1", "8.8.8.8"],
-            "queryStrategy": "UseIPv4",
-        },
         "inbounds": [{
             "tag": "socks-in",
             "listen": "127.0.0.1",
@@ -597,6 +616,9 @@ def selftest():
                 bad.append("server=%r" % cfg.get("server"))
             if cfg.get("obfs", {}).get("type") != "gecko":
                 bad.append("obfs.type=%r" % cfg.get("obfs", {}).get("type"))
+            # вложенная структура obfs.<type>.password
+            if cfg.get("obfs", {}).get("gecko", {}).get("password") != "gp":
+                bad.append("obfs.gecko.password=%r" % cfg.get("obfs", {}).get("gecko", {}))
             if cfg.get("tls", {}).get("sni") != "a.b":
                 bad.append("tls.sni=%r" % cfg.get("tls", {}).get("sni"))
             if bad:
@@ -609,7 +631,9 @@ def selftest():
             print("FAIL  gen_client_from_uri(IPv6/gecko): %s" % e)
 
     # gen_xray: reserved попадает в конфиг; outbound единственный (fail-closed);
-    # DNS настроен явно (remoteDNS 1.1.1.1/8.8.8.8, queryStrategy UseIPv4)
+    # remoteDNS внутри WireGuard outbound (settings.remoteDNS, поле Xray);
+    # dnsServers (частая опечатка, молча игнорируется Xray) быть не должно;
+    # верхнеуровневого "dns" (шёл бы мимо туннеля) быть не должно
     with tempfile.TemporaryDirectory() as td:
         outp = os.path.join(td, "x.json")
         try:
@@ -623,11 +647,19 @@ def selftest():
                 bad.append("outbounds=%r" % [o.get("protocol") for o in ob])
             if ob and ob[0].get("settings", {}).get("reserved") != [3, 17, 99]:
                 bad.append("reserved=%r" % ob[0].get("settings", {}).get("reserved"))
-            if x.get("dns", {}).get("queryStrategy") != "UseIPv4" or "1.1.1.1" not in x["dns"].get("servers", []):
-                bad.append("dns=%r" % x.get("dns"))
+            if ob and ob[0].get("settings", {}).get("remoteDNS") != ["1.1.1.1"]:
+                bad.append("remoteDNS=%r" % ob[0].get("settings", {}).get("remoteDNS"))
+            if ob and "dnsServers" in ob[0].get("settings", {}):
+                bad.append("settings содержит невалидный ключ dnsServers")
+            if "dnsServers" in json.dumps(x):
+                bad.append("dnsServers встречается в конфиге целиком")
+            if ob and ob[0].get("settings", {}).get("noKernelTun") is not True:
+                bad.append("noKernelTun=%r" % ob[0].get("settings", {}).get("noKernelTun"))
+            if "dns" in x:
+                bad.append("верхнеуровневый dns не должен существовать: %r" % x.get("dns"))
             if bad:
                 failed += 1
-                print("FAIL  gen_xray(reserved/failclosed/dns): %s" % "; ".join(bad))
+                print("FAIL  gen_xray(reserved/failclosed/remoteDNS): %s" % "; ".join(bad))
             else:
                 passed += 1
         except Exception as e:
@@ -716,8 +748,15 @@ def main():
         gen_client_from_user(spec_from_flags(rest, ("out", "server", "sni",
                                                     "insecure", "pin", "socks_listen")))
     elif cmd == "genxray":
-        gen_xray(spec_from_flags(rest, ("out", "private_key", "addresses", "peer_public_key",
-                                        "endpoint", "socks_port", "mtu", "reserved")))
+        s = spec_from_flags(rest, ("out", "private_key", "addresses", "peer_public_key",
+                                   "endpoint", "socks_port", "mtu", "reserved"))
+        # приватный ключ WireGuard можно передать через окружение (не через
+        # argv/ps); флаги остаются для тестов
+        for k in ("private_key", "peer_public_key"):
+            env = os.environ.get("HY2_WG_" + k.upper())
+            if env and k not in s:
+                s[k] = env
+        gen_xray(s)
     elif cmd == "b64reserved":
         b64reserved(rest[0])
     elif cmd == "wgcf-parse":
@@ -993,9 +1032,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/etc/hysteria'
+ReadWritePaths='"${BASE}"''
 
-  cat > /etc/systemd/system/hy2-direct.service <<EOF
+  cat > "$UNIT_DIR/hy2-direct.service" <<EOF
 [Unit]
 Description=Hysteria 2 server (route: direct)
 After=network-online.target
@@ -1015,7 +1054,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 WantedBy=multi-user.target
 EOF
 
-  cat > /etc/systemd/system/xray-warp.service <<EOF
+  cat > "$UNIT_DIR/xray-warp.service" <<EOF
 [Unit]
 Description=Xray WireGuard tunnel to Cloudflare WARP (SOCKS5 127.0.0.1:${WARP_SOCKS_PORT})
 After=network-online.target
@@ -1036,7 +1075,7 @@ ${harden}
 WantedBy=multi-user.target
 EOF
 
-  cat > /etc/systemd/system/hy2-warp.service <<EOF
+  cat > "$UNIT_DIR/hy2-warp.service" <<EOF
 [Unit]
 Description=Hysteria 2 server (route: warp via WARP)
 After=network-online.target xray-warp.service
@@ -1058,7 +1097,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 WantedBy=multi-user.target
 EOF
 
-  cat > /etc/systemd/system/hy2-upstream.service <<EOF
+  cat > "$UNIT_DIR/hy2-upstream.service" <<EOF
 [Unit]
 Description=Hysteria 2 client to upstream cascade server (SOCKS5 127.0.0.1:${CASCADE_SOCKS_PORT})
 After=network-online.target
@@ -1079,7 +1118,7 @@ ${harden}
 WantedBy=multi-user.target
 EOF
 
-  cat > /etc/systemd/system/hy2-cascade.service <<EOF
+  cat > "$UNIT_DIR/hy2-cascade.service" <<EOF
 [Unit]
 Description=Hysteria 2 server (route: cascade)
 After=network-online.target hy2-upstream.service
@@ -1102,7 +1141,13 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 WantedBy=multi-user.target
 EOF
 
-  systemctl daemon-reload
+  # daemon-reload только на живом systemd (в песочнице/WSL без systemd юниты
+  # просто записываются файлами)
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+  else
+    info "(systemd не активен — daemon-reload пропущен)"
+  fi
 }
 
 # ----------------------------------------------------------------------------
@@ -1440,14 +1485,22 @@ warp_fetch_reserved(){
   dev=$(sed -n 's/^device_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$acc" | head -n1)
   tok=$(sed -n 's/^access_token[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$acc" | head -n1)
   [ -n "$dev" ] && [ -n "$tok" ] || { err "wgcf-account.toml не содержит device_id/access_token"; return 1; }
+  # токен доступа — в заголовочном файле с правами 600, НЕ в argv
+  # (argv виден всем через ps)
+  local hf
+  hf=$(mktemp)
+  printf 'Authorization: Bearer %s\n' "$tok" > "$hf"
+  chmod 600 "$hf"
   if ! out=$(curl -fsS --max-time 20 \
-      -H "Authorization: Bearer $tok" \
+      -H "@$hf" \
       -H 'User-Agent: 1.1.1.1/6.38.9-5641 (Android 16.0.0)' \
       -H 'CF-Client-Version: a-6.38.9-5641' \
       "https://api.cloudflareclient.com/v0a5641/reg/$dev"); then
+    rm -f "$hf"
     err "Cloudflare API (GET /v0a5641/reg) недоступен — reserved не получен"
     return 1
   fi
+  rm -f "$hf"
   cid=$(printf '%s' "$out" | python3 -c '
 import json, sys
 try:
@@ -1484,8 +1537,8 @@ print(d["private_key"], d["peer_public_key"],
     return 1
   fi
   info "WARP reserved: $reserved"
-  if ! py genxray --out "$WARP_DIR/xray-config.json" \
-      --private_key "$w_priv" --peer_public_key "$w_peers" \
+  if ! HY2_WG_PRIVATE_KEY="$w_priv" HY2_WG_PEER_PUBLIC_KEY="$w_peers" \
+      py genxray --out "$WARP_DIR/xray-config.json" \
       --addresses "$w_addr" --endpoint "$w_ep" \
       --socks_port "$WARP_SOCKS_PORT" --mtu 1280 \
       --reserved "$reserved"; then
@@ -1581,7 +1634,12 @@ warp_setup(){
   fi
   WARP_ENABLED="yes"
   save_state
-  sync_route warp || true
+  # если есть пользователи warp, маршрут обязан реально запуститься:
+  # ошибка sync_route — это ошибка всей операции, а не «успех с оговоркой»
+  if ! sync_route warp; then
+    err "Туннель WARP работает, но экземпляр hy2-warp НЕ запустился — операция НЕ успешна"
+    return 1
+  fi
   ok "WARP включён (SOCKS5 127.0.0.1:$WARP_SOCKS_PORT, egress через Cloudflare)"
 }
 
@@ -1696,7 +1754,13 @@ print(d.get("ok"), d.get("host"), d.get("port"), d.get("has_user"),
     CASCADE_MODE="none"; save_state
     return 1
   fi
-  sync_route cascade || true
+  # если есть пользователи cascade, экземпляр обязан запуститься;
+  # ошибка sync_route — ошибка всей операции (fail-closed сохраняется:
+  # незапущенный hy2-cascade не даёт никакого выхода, в т.ч. прямого)
+  if ! sync_route cascade; then
+    err "Upstream работает, но hy2-cascade НЕ запустился — операция НЕ успешна"
+    return 1
+  fi
   ok "Каскад настроен: $CASCADE_UPSTREAM_MASK"
   info "Пользователей cascade сейчас: $(route_count cascade) — назначай маршрут в меню 6."
 }
@@ -1706,10 +1770,12 @@ cascade_setup_socks5(){
   local url parsed host port user pass ans
   read -r -p "  SOCKS5 upstream (socks5://user:pass@host:port или host:port): " url || return 1
   [ -z "$url" ] && { warn "Отмена"; return 1; }
-  parsed=$(python3 - "$url" 2>&1 <<'PYEOF'
+  # адрес (с паролем) передаётся через stdin, не через argv —
+  # argv виден всем пользователям системы через ps
+  parsed=$(printf '%s' "$url" | python3 -c '
 import sys
 from urllib.parse import urlsplit, unquote
-s = sys.argv[1].strip()
+s = sys.stdin.read().strip()
 if "://" not in s:
     s = "socks5://" + s
 try:
@@ -1725,8 +1791,7 @@ if not host:
 user = unquote(u.username) if u.username else ""
 pw = unquote(u.password) if u.password else ""
 print("%s\t%d\t%s\t%s" % (host, port, user, pw))
-PYEOF
-  ) || { err "$parsed"; return 1; }
+' 2>&1) || { err "$parsed"; return 1; }
   IFS=$'\t' read -r host port user pass <<< "$parsed"
   [ -n "$host" ] || { err "Не разобрал адрес"; return 1; }
 
@@ -1743,7 +1808,10 @@ PYEOF
   save_state
 
   write_units
-  sync_route cascade || true
+  if ! sync_route cascade; then
+    err "hy2-cascade НЕ запустился с внешним SOCKS5 — операция НЕ успешна"
+    return 1
+  fi
   if [ "$(route_count cascade)" -gt 0 ]; then
     cascade_check_egress || warn "Проверка egress не прошла — проверь внешний SOCKS5 (меню 9)."
   else
@@ -2378,36 +2446,53 @@ update_components(){
     return 1
   fi
   install_wgcf_bin "$tmpd/wgcf" force || warn "wgcf не обновлён (осталась прежняя версия)"
-  # атомарная замена с сохранением .prev для отката
+  # атомарная замена с сохранением .prev для отката; при первой же ошибке
+  # замены откатываются ВСЕ уже заменённые бинарники
   local b src
   for b in "$HY_BIN:$tmpd/hysteria" "$XRAY_BIN:$tmpd/xray" "$WGCF_BIN:$tmpd/wgcf"; do
     src="${b#*:}"; b="${b%%:*}"
     [ -f "$src" ] || continue
     [ -f "$b" ] && cp -a "$b" "$b.prev"
-    install -m 755 "$src" "$b" || failed="замена $b"
+    if ! install -m 755 "$src" "$b"; then
+      failed="замена $b"
+      break
+    fi
   done
   rm -rf "$tmpd"
   if [ -n "$failed" ]; then
-    err "$failed не удалась — восстанови через 'hy2-manager update' или вручную из *.prev"
+    err "$failed не удалась — ОТКАТ всех уже заменённых бинарников"
+    rollback_bins || true
+    err "Откат выполнен — система в прежнем состоянии. Обновление НЕ применено."
     return 1
   fi
   record_versions
-  local svc
+  # перезапуск всех включённых служб; каждая ошибка запомниается
+  local bad_restart="" svc
   for svc in xray-warp hy2-direct hy2-warp hy2-upstream hy2-cascade; do
-    if systemctl is-enabled "$svc" >/dev/null 2>&1; then
-      if systemctl restart "$svc"; then ok "$svc перезапущен"; else warn "$svc не перезапустился"; fi
-    fi
+    systemctl is-enabled "$svc" >/dev/null 2>&1 || continue
+    if systemctl restart "$svc"; then ok "$svc перезапущен"; else bad_restart="$bad_restart $svc"; fi
   done
   sleep 3
-  # обязательная служба не поднялась -> настоящий откат на *.prev
-  if systemctl is-enabled hy2-direct >/dev/null 2>&1 && ! systemctl is-active --quiet hy2-direct; then
-    err "hy2-direct не работает после обновления — ОТКАТ на предыдущие бинарники"
-    rollback_bins
-    if systemctl is-active --quiet hy2-direct; then
-      warn "Откат выполнен, hy2-direct работает. Обновление НЕ применено."
-      return 0
+  # проверяем активность КАЖДОЙ включённой службы, не только hy2-direct
+  local bad_active=""
+  for svc in xray-warp hy2-direct hy2-warp hy2-upstream hy2-cascade; do
+    systemctl is-enabled "$svc" >/dev/null 2>&1 || continue
+    systemctl is-active --quiet "$svc" || bad_active="$bad_active $svc"
+  done
+  if [ -n "$bad_restart" ] || [ -n "$bad_active" ]; then
+    err "После обновления НЕ работают:$bad_restart$bad_active"
+    err "ОТКАТ всех бинарников на предыдущие версии (*.prev)"
+    rollback_bins || true
+    local still_bad="" 
+    for svc in xray-warp hy2-direct hy2-warp hy2-upstream hy2-cascade; do
+      systemctl is-enabled "$svc" >/dev/null 2>&1 || continue
+      systemctl is-active --quiet "$svc" || still_bad="$still_bad $svc"
+    done
+    if [ -z "$still_bad" ]; then
+      warn "Откат выполнен, все службы работают. Обновление НЕ применено."
+    else
+      err "Откат выполнен, но НЕ восстановились:$still_bad — проверь journalctl -u <служба>"
     fi
-    err "Откат не помог — проверь journalctl -u hy2-direct"
     return 1
   fi
   ok "Обновление завершено (предыдущие версии сохранены в *.prev)"
@@ -2462,7 +2547,7 @@ do_backup(){
   f="$BACKUP_DIR/hy2-backup-$ts.tar.gz"
   local -a inc=(etc/hysteria)
   local uf
-  for uf in /etc/systemd/system/hy2-*.service /etc/systemd/system/xray-warp.service; do
+  for uf in "$UNIT_DIR"/hy2-*.service "$UNIT_DIR"/xray-warp.service; do
     [ -f "$uf" ] && inc+=("${uf#/}") || true
   done
   if ! tar -czf "$f" -C / "${inc[@]}" 2>/dev/null; then
@@ -2704,12 +2789,12 @@ selftest(){
   fi
 
   # 15. systemd-зависимости в юнитах (Requires/BindsTo/wait-socks)
-  if [ -f /etc/systemd/system/hy2-warp.service ] && [ -f /etc/systemd/system/hy2-cascade.service ]; then
-    if grep -q '^Requires=xray-warp.service' /etc/systemd/system/hy2-warp.service \
-       && grep -q '^BindsTo=xray-warp.service' /etc/systemd/system/hy2-warp.service \
-       && grep -q '^Requires=hy2-upstream.service' /etc/systemd/system/hy2-cascade.service \
-       && grep -q '^BindsTo=hy2-upstream.service' /etc/systemd/system/hy2-cascade.service \
-       && grep -q 'wait-socks' /etc/systemd/system/hy2-cascade.service; then
+  if [ -f "$UNIT_DIR/hy2-warp.service" ] && [ -f "$UNIT_DIR/hy2-cascade.service" ]; then
+    if grep -q '^Requires=xray-warp.service' "$UNIT_DIR/hy2-warp.service" \
+       && grep -q '^BindsTo=xray-warp.service' "$UNIT_DIR/hy2-warp.service" \
+       && grep -q '^Requires=hy2-upstream.service' "$UNIT_DIR/hy2-cascade.service" \
+       && grep -q '^BindsTo=hy2-upstream.service' "$UNIT_DIR/hy2-cascade.service" \
+       && grep -q 'wait-socks' "$UNIT_DIR/hy2-cascade.service"; then
       res PASS "systemd-зависимости: Requires/BindsTo/wait-socks на месте"
     else
       res FAIL "systemd-зависимости не настроены (Requires/BindsTo/wait-socks)"
@@ -3196,4 +3281,5 @@ main(){
 }
 
 main "$@"
+
 

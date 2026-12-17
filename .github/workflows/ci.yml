@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: bash -n (синтаксис)
+        run: bash -n hy2-manager.sh && bash -n tests/run_tests.sh && bash -n tests/full_test.sh
+
+      - name: ShellCheck (уровень warning)
+        run: shellcheck -S warning hy2-manager.sh tests/run_tests.sh tests/full_test.sh
+
+      - name: py_compile встроенного hy2.py (извлечение как у установщика)
+        run: |
+          tmpd="$(mktemp -d)"
+          awk '
+            /^#__HY2PY_BEGIN__$/ {f = 1; next}
+            /^#__HY2PY_END__$/   {f = 0; next}
+            f {
+              if ($0 ~ /^cat <<.HY2PY_EOF. >\/dev\/null$/) next
+              if ($0 == "HY2PY_EOF") next
+              print
+            }
+          ' hy2-manager.sh > "$tmpd/hy2.py"
+          python3 -m py_compile "$tmpd/hy2.py"
+          ! head -n1 "$tmpd/hy2.py" | grep -q '^cat <<'
+          ! grep -q '^HY2PY_EOF$' "$tmpd/hy2.py"
+
+      - name: run_tests.sh (самотест: парсер URI, генераторы, права, argv-гигиена)
+        run: bash tests/run_tests.sh
+
+      - name: full_test.sh (песочница: все конфиги, юниты, изоляция)
+        run: bash tests/full_test.sh

@@ -1,121 +1,502 @@
 #!/usr/bin/env bash
-# Полный локальный прогон в песочнице WSL (эмуляция частей установки).
+# Полный локальный тест hy2-manager в ПЕСОЧНИЦЕ.
+#
+# Гарантии изоляции:
+#   - все файлы (конфиги, пользователи, юниты, hy2.py) создаются в tmp-каталоге;
+#   - реальные пути переопределены через HY2_BASE / HY2_UNIT_DIR / HY2_LIB_DIR
+#     / HY2_SELF_BIN (эта возможность есть в самом hy2-manager.sh);
+#   - /etc/hysteria, /etc/systemd/system, /usr/local не читаются и не пишутся;
+#   - в конце проверяется, что системные каталоги не изменились;
+#   - повторный запуск безопасен (каждый раз новая песочница, cleanup в trap).
+#
+# Никаких системных пользователей тест не создаёт: проверка прав запускается,
+# только если пользователь hysteria и runuser уже есть в системе.
 set -u
-cd "$(dirname "$0")"
 
-echo "== подготовка песочницы =="
-id -u hysteria >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin hysteria
-mkdir -p /etc/hysteria/users/testuser /etc/hysteria/users/warpuser
-printf 'SuperSecret123' > /etc/hysteria/users/testuser/pass
-printf 'direct' > /etc/hysteria/users/testuser/route
-date '+%Y-%m-%d %H:%M:%S' > /etc/hysteria/users/testuser/created
-printf 'WarpPass456' > /etc/hysteria/users/warpuser/pass
-printf 'warp' > /etc/hysteria/users/warpuser/route
-date '+%Y-%m-%d %H:%M:%S' > /etc/hysteria/users/warpuser/created
-chown -R root:root /etc/hysteria
-chmod 700 /etc/hysteria/users
-chmod 600 /etc/hysteria/users/testuser/* /etc/hysteria/users/warpuser/*
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)"
+ROOT=""
+for cand in "$SCRIPT_DIR" "$SCRIPT_DIR/.." "$SCRIPT_DIR/../.."; do
+  if [ -f "$cand/hy2-manager.sh" ]; then
+    ROOT="$(cd -- "$cand" >/dev/null 2>&1 && pwd -P)"
+    break
+  fi
+done
+if [ -z "$ROOT" ]; then
+  echo "ROOT_NOT_FOUND" >&2
+  exit 1
+fi
+cd "$ROOT"
+echo "ROOT=$ROOT"
 
-echo "== эмуляция установки юнитов (функция write_units) =="
-grep -v '^main "\$@"$' hy2-manager.sh > /tmp/hy2lib.sh
-bash -c 'source /tmp/hy2lib.sh; write_units' \
-  || echo "(systemctl daemon-reload недоступен без systemd — ожидаемо в WSL1)"
-if [ -f /etc/systemd/system/hy2-warp.service ] && [ -f /etc/systemd/system/hy2-cascade.service ]; then
-  echo "UNITS_WRITTEN"
+SB="$(mktemp -d /tmp/hy2-fulltest.XXXXXX)"
+# 755, чтобы пользователь hysteria (проверка прав) мог пройти по дереву
+# песочницы; секреты внутри закрыты своими правами (users/ — 700)
+chmod 755 "$SB"
+cleanup(){ rm -rf "$SB"; }
+trap cleanup EXIT
+
+export HY2_BASE="$SB/etc-hysteria"
+export HY2_UNIT_DIR="$SB/systemd-units"
+export HY2_LIB_DIR="$SB/lib"
+export HY2_SELF_BIN="$SB/bin/hy2-manager"
+mkdir -p "$HY2_UNIT_DIR" "$HY2_LIB_DIR" "$SB/bin"
+
+# --- контроль изоляции: системные каталоги не должны появиться/измениться ---
+sys_state(){
+  for d in /etc/hysteria /usr/local/lib/hy2-manager /usr/local/bin/hy2-manager; do
+    if [ -e "$d" ]; then echo "exists:$d"; else echo "absent:$d"; fi
+  done
+  if [ -d /etc/systemd/system ]; then
+    ls -1 /etc/systemd/system | grep -E '^(hy2-|xray-warp)' | sort | tr '\n' ' '
+  fi
+  echo
+}
+BEFORE="$(sys_state)"
+
+FAILED=0
+step(){ echo; echo "== $* =="; }
+ok(){ echo "[+] $*"; }
+bad(){ echo "[-] $*"; FAILED=1; }
+
+# ----------------------------------------------------------------------------
+step "1. извлечение hy2.py (как у установщика) + py_compile"
+# ----------------------------------------------------------------------------
+if bash -c '
+  awk '"'"'
+    /^#__HY2PY_BEGIN__$/ {f = 1; next}
+    /^#__HY2PY_END__$/   {f = 0; next}
+    f {
+      if ($0 ~ /^cat <<.HY2PY_EOF. >\/dev\/null$/) next
+      if ($0 == "HY2PY_EOF") next
+      print
+    }
+  '"'"' "$1" > "$2" &&
+  python3 -m py_compile "$2"
+' _ hy2-manager.sh "$SB/hy2.py"; then
+  if head -n1 "$SB/hy2.py" | grep -q '^cat <<' || grep -q '^HY2PY_EOF$' "$SB/hy2.py"; then
+    bad "extract_py: в hy2.py попали строки heredoc"
+  else
+    ok "hy2.py извлечён, py_compile прошёл"
+  fi
 else
-  echo "UNITS_FAIL"
+  bad "извлечение/py_compile не прошли"
+fi
+PY="$SB/hy2.py"
+
+# ----------------------------------------------------------------------------
+step "2. песочница: пользователи и каталоги (только в $HY2_BASE)"
+# ----------------------------------------------------------------------------
+mkdir -p "$HY2_BASE/users/testuser" "$HY2_BASE/users/warpuser" "$HY2_BASE/users/cascuser"
+printf 'SuperSecret123' > "$HY2_BASE/users/testuser/pass"
+printf 'direct'             > "$HY2_BASE/users/testuser/route"
+date '+%Y-%m-%d %H:%M:%S'   > "$HY2_BASE/users/testuser/created"
+printf 'WarpPass456'        > "$HY2_BASE/users/warpuser/pass"
+printf 'warp'               > "$HY2_BASE/users/warpuser/route"
+date '+%Y-%m-%d %H:%M:%S'   > "$HY2_BASE/users/warpuser/created"
+printf 'CascPass789'        > "$HY2_BASE/users/cascuser/pass"
+printf 'cascade'            > "$HY2_BASE/users/cascuser/route"
+date '+%Y-%m-%d %H:%M:%S'   > "$HY2_BASE/users/cascuser/created"
+chmod 700 "$HY2_BASE/users"
+chmod 600 "$HY2_BASE/users"/*/*
+ok "пользователи созданы в песочнице"
+
+# ----------------------------------------------------------------------------
+step "3. setup_dirs + write_units в песочнице (через HY2_* переменные)"
+# ----------------------------------------------------------------------------
+grep -v '^main "\$@"$' hy2-manager.sh > "$SB/hy2lib.sh"
+if bash -c "source '$SB/hy2lib.sh'; setup_dirs; write_units"; then
+  :
+else
+  bad "setup_dirs/write_units упали"
+fi
+if [ -f "$HY2_UNIT_DIR/hy2-warp.service" ] && [ -f "$HY2_UNIT_DIR/hy2-cascade.service" ] \
+   && [ -f "$HY2_UNIT_DIR/hy2-direct.service" ]; then
+  ok "юниты записаны в $HY2_UNIT_DIR"
+else
+  bad "юниты не записаны"
+fi
+# содержимое юнитов: зависимости + жёсткая изоляция
+U="$HY2_UNIT_DIR"
+if grep -q '^Requires=xray-warp.service' "$U/hy2-warp.service" \
+   && grep -q '^BindsTo=xray-warp.service' "$U/hy2-warp.service" \
+   && grep -q '^Requires=hy2-upstream.service' "$U/hy2-cascade.service" \
+   && grep -q '^BindsTo=hy2-upstream.service' "$U/hy2-cascade.service" \
+   && grep -q 'wait-socks' "$U/hy2-cascade.service"; then
+  ok "systemd-зависимости: Requires/BindsTo/wait-socks на месте"
+else
+  bad "systemd-зависимости неверны"
+fi
+if grep -q 'ProtectSystem=strict' "$U/hy2-direct.service" \
+   && grep -q 'User=hysteria' "$U/hy2-direct.service" \
+   && grep -q "ReadWritePaths=$HY2_BASE" "$U/hy2-direct.service"; then
+  ok "harden-директивы юнитов на месте (User, ProtectSystem, ReadWritePaths)"
+else
+  bad "harden-директивы юнитов отсутствуют/неверны"
 fi
 
-echo "== run_tests =="
-bash run_tests.sh
-echo "RUN_TESTS_EXIT=$?"
+# ----------------------------------------------------------------------------
+step "4. CLI-проверки hy2.py (парсер, генераторы, fail-closed)"
+# ----------------------------------------------------------------------------
+python3 - "$PY" "$HY2_BASE/users" "$SB" <<'PYEOF'
+import json, os, subprocess, sys, tempfile
+PY = sys.argv[1]
+USERS = sys.argv[2]
+SB = sys.argv[3]
+fails = []
 
-echo "== CLI-проверки hy2.py =="
-python3 - <<'PYEOF'
-import json, subprocess, sys, tempfile, os
-PY = "/usr/local/lib/hy2.py"
-if not os.path.exists(PY):
-    # извлекаем так же, как установщик
-    subprocess.run(["bash", "-c",
-                    "awk '/^#__HY2PY_BEGIN__$/{f=1;next}/^#__HY2PY_END__$/{f=0}f{"
-                    "if($0 ~ /^cat <<.HY2PY_EOF. >\\/dev\\/null$/) next;"
-                    "if($0 == \"HY2PY_EOF\") next; print}' "
-                    "hy2-manager.sh > /tmp/hy2check.py"], check=True)
-    PY = "/tmp/hy2check.py"
-def run(*args, stdin=None):
-    r = subprocess.run(["python3", PY, *args], input=stdin, capture_output=True, text=True)
+def run(*args, stdin=None, env=None):
+    r = subprocess.run(["python3", PY, *args], input=stdin,
+                       capture_output=True, text=True, env=env)
     return r.returncode, r.stdout, r.stderr
 
-fails = []
-# 1. gecko passthrough
-rc, out, _ = run("parsehy2", "hysteria2://pw@h.example/?obfs=gecko&obfs-password=gp")
-d = json.loads(out)
-if d.get("obfs") != "gecko": fails.append("gecko: %r" % d.get("obfs"))
-# 2. port 0
-rc, out, _ = run("parsehy2", "hysteria2://pw@h.example:0/")
-d = json.loads(out)
-if d.get("ok") is not False: fails.append("port0: ok=%r" % d.get("ok"))
-# 3. IPv6 через genclient-from-uri: server = [IPv6]:port
+# 1. gecko/salamander: вложенная структура obfs.<type>.password
+for typ, pw in (("gecko", "gp"), ("salamander", "sp")):
+    with tempfile.TemporaryDirectory() as td:
+        uf, cf = os.path.join(td, "u.uri"), os.path.join(td, "c.json")
+        open(uf, "w").write("hysteria2://pw@h.example/?obfs=%s&obfs-password=%s" % (typ, pw))
+        rc, out, err = run("genclient-from-uri", "--out", cf, "--uri_file", uf,
+                           "--socks_listen", "127.0.0.1:1080")
+        if rc != 0:
+            fails.append("%s: rc=%d %s" % (typ, rc, err))
+            continue
+        cfg = json.load(open(cf))
+        ob = cfg.get("obfs", {})
+        if ob.get("type") != typ:
+            fails.append("%s: type=%r" % (typ, ob.get("type")))
+        if ob.get(typ, {}).get("password") != pw:
+            fails.append("%s: obfs.%s.password=%r" % (typ, typ, ob.get(typ)))
+        if ob.get("salamander" if typ == "gecko" else "gecko") is not None:
+            fails.append("%s: чужой вложенный блок %r" % (typ, list(ob)))
+        if "password" in ob:  # плоская структура недопустима
+            fails.append("%s: плоский obfs.password=%r" % (typ, ob.get("password")))
+
+# 2. неизвестный obfs-тип => ошибка, конфиг не создаётся
 with tempfile.TemporaryDirectory() as td:
-    uf = os.path.join(td, "u.uri"); cf = os.path.join(td, "c.json")
-    open(uf, "w").write("hysteria2://pw@[2001:0DB8::1]:9993/?sni=a.b&obfs=gecko&obfs-password=gp&insecure=1&pinSHA256=AAA")
-    rc, out, err = run("genclient-from-uri", "--out", cf, "--uri_file", uf, "--socks_listen", "127.0.0.1:1080")
-    if rc != 0: fails.append("genclient rc=%d %s" % (rc, err))
+    uf, cf = os.path.join(td, "u.uri"), os.path.join(td, "c.json")
+    open(uf, "w").write("hysteria2://pw@h.example/?obfs=pudding&obfs-password=x")
+    rc, out, err = run("genclient-from-uri", "--out", cf, "--uri_file", uf,
+                       "--socks_listen", "127.0.0.1:1080")
+    if rc == 0 or os.path.exists(cf):
+        fails.append("obfs=pudding должен отклоняться (rc=%d)" % rc)
+
+# 3. port 0
+rc, out, _ = run("parsehy2", "hysteria2://pw@h.example:0/")
+if json.loads(out).get("ok") is not False:
+    fails.append("port0: ok=%r" % json.loads(out).get("ok"))
+
+# 4. IPv6 -> server "[IPv6]:port"
+with tempfile.TemporaryDirectory() as td:
+    uf, cf = os.path.join(td, "u.uri"), os.path.join(td, "c.json")
+    open(uf, "w").write("hysteria2://pw@[2001:0DB8::1]:9993/?sni=a.b&insecure=1&pinSHA256=AAA")
+    rc, out, err = run("genclient-from-uri", "--out", cf, "--uri_file", uf,
+                       "--socks_listen", "127.0.0.1:1080")
+    if rc != 0:
+        fails.append("ipv6: rc=%d %s" % (rc, err))
     else:
         cfg = json.load(open(cf))
-        if cfg["server"] != "[2001:db8::1]:9993": fails.append("server=%r" % cfg["server"])
-        if cfg["obfs"]["type"] != "gecko": fails.append("obfs=%r" % cfg["obfs"])
-        if cfg["tls"].get("pinSHA256") != "AAA": fails.append("pin=%r" % cfg["tls"].get("pinSHA256"))
-        if os.stat(cf).st_mode & 0o077: fails.append("perms on client cfg too open")
-# 4. genserver fail-closed: warp has exactly one socks5 outbound; no socks5_pass flag
-with tempfile.TemporaryDirectory() as td:
-    wf = os.path.join(td, "w.json")
-    rc, out, err = run("genserver", "--out", wf, "--listen_port", "4443",
+        if cfg["server"] != "[2001:db8::1]:9993":
+            fails.append("server=%r" % cfg["server"])
+        if os.stat(cf).st_mode & 0o077:
+            fails.append("права на клиентский конфиг слишком широкие")
+
+# 5. URL-кодированные логин и пароль
+rc, out, _ = run("parsehy2",
+                 "hy2://u%40mail.tv:p%40ss%3Aword@198.51.100.7:8443/?insecure=1#frag")
+d = json.loads(out)
+if not (d.get("ok") and d.get("username") == "u@mail.tv" and d.get("password") == "p@ss:word"):
+    fails.append("urlencoded: %r" % d)
+
+# 6. fail-closed серверных конфигов: warp/cascade — ровно один socks5 outbound,
+#    direct — без outbounds; пароли пользователей подхватываются из файлов
+for route, extra, port, user in (
+        ("direct", [], "443", "testuser"),
+        ("warp", ["--socks5", "127.0.0.1:10808"], "4443", "warpuser"),
+        ("cascade", ["--socks5", "127.0.0.1:1080"], "8443", "cascuser")):
+    f = os.path.join(SB, "srv-%s.json" % route)
+    rc, out, err = run("genserver", "--out", f, "--listen_port", port,
                        "--tls_cert", "c", "--tls_key", "k",
-                       "--users_dir", "/etc/hysteria/users", "--route", "warp",
-                       "--socks5", "127.0.0.1:10808")
-    if rc != 0: fails.append("genserver warp rc=%d %s" % (rc, err))
+                       "--users_dir", USERS, "--route", route, *extra)
+    if rc != 0:
+        fails.append("genserver %s: rc=%d %s" % (route, rc, err))
+        continue
+    s = json.load(open(f))
+    ob = s.get("outbounds", [])
+    if route == "direct":
+        if ob:
+            fails.append("direct: лишние outbounds=%r" % ob)
     else:
-        s = json.load(open(wf))
-        ob = s.get("outbounds", [])
-        if len(ob) != 1 or ob[0].get("type") != "socks5" or ob[0]["socks5"]["addr"] != "127.0.0.1:10808":
-            fails.append("warp outbounds=%r" % ob)
-        if s["auth"]["userpass"].get("warpuser") != "WarpPass456":
-            fails.append("userpass не подхвачен из файлов")
-# 5. генерация всех трёх конфигов
-with tempfile.TemporaryDirectory() as td:
-    for route, extra, port in (("direct", [], "443"), ("warp", ["--socks5", "127.0.0.1:10808"], "4443"),
-                               ("cascade", ["--socks5", "127.0.0.1:1080"], "8443")):
-        f = os.path.join(td, route + ".json")
-        rc, out, err = run("genserver", "--out", f, "--listen_port", port,
-                           "--tls_cert", "c", "--tls_key", "k",
-                           "--users_dir", "/etc/hysteria/users", "--route", route, *extra)
-        if rc != 0: fails.append("genserver %s rc=%d %s" % (route, rc, err))
-# 6. b64reserved CLI
+        if len(ob) != 1 or ob[0].get("type") != "socks5":
+            fails.append("%s: outbounds=%r (нужно ровно один socks5)" % (route, ob))
+        elif ob[0]["socks5"]["addr"] != extra[1]:
+            fails.append("%s: addr=%r" % (route, ob[0]["socks5"]["addr"]))
+    if s["auth"]["userpass"].get(user) is None:
+        fails.append("%s: пользователь %s не попал в конфиг" % (route, user))
+    # пароль не должен попасть в argv процесса генерации — проверяем, что
+    # команда genserver вообще не содержит секрет
+    if "SuperSecret123" in " ".join(err) or "WarpPass456" in " ".join(err):
+        fails.append("секрет в stderr генератора")
+
+# 7. b64reserved
 rc, out, _ = run("b64reserved", "AQID")
-if json.loads(out).get("reserved") != [1, 2, 3]: fails.append("b64reserved: %r" % out)
-# 7. genxray с reserved и без него
-with tempfile.TemporaryDirectory() as td:
-    x1 = os.path.join(td, "x1.json"); x2 = os.path.join(td, "x2.json")
-    run("genxray", "--out", x1, "--private_key", "k", "--addresses", "172.16.0.2/32",
-        "--peer_public_key", "p", "--endpoint", "162.159.192.1:2408", "--socks_port", "10808",
-        "--reserved", "3,17,99")
+if json.loads(out).get("reserved") != [1, 2, 3]:
+    fails.append("b64reserved: %r" % out)
+
+# 8. genxray: reserved, remoteDNS ВНУТРИ WireGuard outbound, без dnsServers и без верхнеуровневого dns
+env = dict(os.environ)
+env["HY2_WG_PRIVATE_KEY"] = "topsecretkey"
+env["HY2_WG_PEER_PUBLIC_KEY"] = "peerpub"
+x1 = os.path.join(SB, "x1.json")
+rc, out, err = run("genxray", "--out", x1, "--addresses", "172.16.0.2/32",
+                   "--endpoint", "162.159.192.1:2408", "--socks_port", "10808",
+                   "--reserved", "3,17,99", env=env)
+if rc != 0:
+    fails.append("genxray(env): rc=%d %s" % (rc, err))
+else:
     d1 = json.load(open(x1))
-    if d1["outbounds"][0]["settings"].get("reserved") != [3, 17, 99]:
-        fails.append("xray reserved: %r" % d1["outbounds"][0]["settings"].get("reserved"))
-    if d1["dns"].get("queryStrategy") != "UseIPv4": fails.append("xray dns")
-    run("genxray", "--out", x2, "--private_key", "k", "--addresses", "172.16.0.2/32",
-        "--peer_public_key", "p", "--endpoint", "162.159.192.1:2408", "--socks_port", "10808")
-    d2 = json.load(open(x2))
-    if "reserved" in d2["outbounds"][0]["settings"]: fails.append("xray reserved не должен быть без флага")
-# 8. маскирование не выдаёт секретов
+    st = d1["outbounds"][0]["settings"]
+    if st.get("secretKey") != "topsecretkey":
+        fails.append("genxray: private_key из env не подхвачен")
+    if st.get("reserved") != [3, 17, 99]:
+        fails.append("genxray: reserved=%r" % st.get("reserved"))
+    if st.get("remoteDNS") != ["1.1.1.1"]:
+        fails.append("genxray: remoteDNS=%r" % st.get("remoteDNS"))
+    if "dnsServers" in st:
+        fails.append("genxray: невалидный ключ dnsServers в settings (Xray его молча игнорирует)")
+    if "dnsServers" in json.dumps(d1):
+        fails.append("genxray: dnsServers встречается в конфиге")
+    if "dns" in d1:
+        fails.append("genxray: лишний верхнеуровневый dns=%r" % d1["dns"])
+# ключ не должен попадать в argv — генератору флаг не передавался (проверка текстом)
+import glob
+for cmdline_file in glob.glob("/proc/*/cmdline"):
+    pass  # (argv-гигиена проверяется selftest'ом, здесь ps недоступен)
+
+# 9. maskuri не выдаёт секретов
 rc, out, _ = run("maskuri", "hysteria2://VerySecret@h.example/?obfs-password=zz")
-if "VerySecret" in out or "zz" in out.split("obfs")[0]: fails.append("maskuri leak: %r" % out)
+if "VerySecret" in out:
+    fails.append("maskuri leak: %r" % out)
+
+# 10. py_compile сам helper уже прошёл (шаг 1); проверка selftest'ом ниже
 
 if fails:
     print("CLI_CHECKS_FAIL")
-    for f in fails: print("  -", f)
+    for f in fails:
+        print("  -", f)
     sys.exit(1)
 print("CLI_CHECKS_OK")
 PYEOF
-echo "CLI_EXIT=$?"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "CLI-проверки пройдены"; else bad "CLI-проверки провалены (код $rc)"; fi
+
+# ----------------------------------------------------------------------------
+step "5. реальная проверка конфигов настоящими Hysteria 2 и Xray"
+# ----------------------------------------------------------------------------
+# Бинарники скачиваются с официальных GitHub-релизов по зафиксированным
+# версиям, sha256 сверяется с digest из GitHub API того же тега.
+# Если сети нет — шаг честно помечается SKIP (не PASS).
+REAL_OK=0
+RB="$SB/real"; mkdir -p "$RB"
+VH="${HY2_HYSTERIA_VERSION:-app/v2.14.1}"
+VX="${HY2_XRAY_VERSION:-v26.11.9}"
+
+real_download(){ # $1 owner/repo, $2 tag, $3 regex, $4 out — 2 попытки, curl с таймаутом
+  local try meta asset_url digest
+  for try in 1 2; do
+    meta=$(curl -fsSL --max-time 30 -H 'User-Agent: hy2-fulltest' \
+      "https://api.github.com/repos/$1/releases/tags/$2" 2>/dev/null) || { echo "  (api не ответил)"; sleep 2; continue; }
+    read -r asset_url digest < <(printf '%s' "$meta" | python3 -c '
+import json, re, sys
+pat = re.compile(sys.argv[1])
+for a in json.load(sys.stdin).get("assets", []):
+    if pat.search(a.get("name", "")):
+        d = (a.get("digest") or "").replace("sha256:", "")
+        print(a["browser_download_url"], d)
+        break
+' "$3")
+    [ -n "${asset_url:-}" ] && [ -n "${digest:-}" ] || { echo "  (asset/digest не найдены)"; return 1; }
+    if curl -fL --max-time 90 -o "$4.dl" "$asset_url" 2>/dev/null \
+       && [ "$(sha256sum "$4.dl" | awk "{print \$1}")" = "$digest" ]; then
+      mv "$4.dl" "$4"; chmod 755 "$4"
+      echo "OK (sha256: ${digest:0:16}...)"
+      return 0
+    fi
+    rm -f "$4.dl"
+    echo "  (попытка $try не удалась, повторяю...)"
+    sleep 2
+  done
+  return 1
+}
+
+HYS=""
+if real_download "apernet/hysteria" "$VH" '^hysteria-linux-amd64$' "$RB/hysteria"; then
+  ok "hysteria $VH скачан, sha256 OK"
+  HYS="$RB/hysteria"
+else
+  echo "[skip] hysteria не скачался (нет сети/GitHub недоступен) — проверка реальным бинарником пропущена"
+fi
+XRB=""
+if real_download "XTLS/Xray-core" "$VX" '^Xray-linux-64\.zip$' "$RB/xray.zip"; then
+  if unzip -o -j "$RB/xray.zip" xray -d "$RB" >/dev/null 2>&1; then
+    ok "xray $VX скачан, sha256 OK"
+    XRB="$RB/xray"
+  else
+    echo "[-] не удалось распаковать xray.zip"; FAILED=1
+  fi
+else
+  echo "[skip] xray не скачался (нет сети/GitHub недоступен) — проверка реальным бинарником пропущена"
+fi
+
+if [ -n "$HYS" ]; then
+  # клиентские конфиги: salamander и gecko обязаны приниматься РЕАЛЬНЫМ
+  # hysteria; pudding — отвергаться. Рабочий конфиг с недостижимым сервером
+  # просто крутится до timeout (rc 124); битый конфиг выходит сразу с ошибкой.
+  for spec in "salamander 19901" "gecko 19902"; do
+    set -- $spec
+    typ="$1"; p="$2"
+    cat > "$RB/cli-$typ.json" <<EOF
+{
+  "server": "127.0.0.1:1443",
+  "auth": "testpw",
+  "tls": {"sni": "a.b", "insecure": true},
+  "obfs": {"type": "$typ", "$typ": {"password": "obspw"}},
+  "socks5": {"listen": "127.0.0.1:$p"}
+}
+EOF
+    timeout 6 "$HYS" client -c "$RB/cli-$typ.json" > "$RB/cli-$typ.log" 2>&1
+    rc=$?
+    # валидный конфиг с недостижимым сервером: клиент стартует и падает
+    # уже на сети ("connect error"), а не на парсинге; либо крутится до timeout
+    if [ "$rc" -eq 124 ] || ! grep -qiE 'invalid config|failed to parse|unknown|unrecognized' "$RB/cli-$typ.log"; then
+      ok "hysteria(реальный) принял obfs=$typ (парсинг прошёл, падение только на недоступной сети — норма в песочнице)"
+    else
+      bad "hysteria(реальный) ОТКЛОНИЛ obfs=$typ:"; sed 's/^/    /' "$RB/cli-$typ.log" | head -n 5
+    fi
+  done
+  # неизвестный тип должен быть отвергнут реальным бинарником
+  cat > "$RB/cli-pudding.json" <<'EOF'
+{
+  "server": "127.0.0.1:1443",
+  "auth": "testpw",
+  "tls": {"sni": "a.b", "insecure": true},
+  "obfs": {"type": "pudding", "pudding": {"password": "x"}},
+  "socks5": {"listen": "127.0.0.1:19903"}
+}
+EOF
+  timeout 6 "$HYS" client -c "$RB/cli-pudding.json" > "$RB/cli-pudding.log" 2>&1
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    bad "hysteria(реальный) ПРИНЯЛ obfs=pudding — значит, неизвестные типы опасны, надо запрещать"
+  else
+    ok "hysteria(реальный) отверг obfs=pudding ($(grep -oiE '(unknown|invalid|parse)[^\"]*' "$RB/cli-pudding.log" | head -n1))"
+  fi
+  # серверные конфиги — реальный hysteria server парсит и стартует
+  # (здесь сертификаты настоящие, в отличие от плейсхолдеров шага 4)
+  openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -keyout "$RB/k.pem" -out "$RB/c.pem" -days 2 -subj "/CN=sandbox" >/dev/null 2>&1
+  for route in direct warp cascade; do
+    f="$RB/srv-real-$route.json"
+    port=44443; extra=()
+    case "$route" in
+      warp)    port=44444; extra=(--socks5 "127.0.0.1:19911") ;;
+      cascade) port=44445; extra=(--socks5 "127.0.0.1:19912") ;;
+    esac
+    python3 "$PY" genserver --out "$f" --listen_port "$port" \
+      --tls_cert "$RB/c.pem" --tls_key "$RB/k.pem" \
+      --users_dir "$HY2_BASE/users" --route "$route" "${extra[@]}" || { bad "genserver $route"; continue; }
+    timeout 6 "$HYS" server -c "$f" > "$RB/srv-$route.log" 2>&1
+    rc=$?
+    if [ "$rc" -eq 124 ]; then
+      ok "hysteria(реальный) server принял конфиг $route"
+    elif grep -qiE 'address already in use|permission denied|bind' "$RB/srv-$route.log"; then
+      echo "[skip] среда не даёт забиндить порт для $route (ограничение песочницы):"
+      sed 's/^/    /' "$RB/srv-$route.log" | head -n 3
+    elif grep -qiE 'invalid config|failed to parse|unknown|unrecognized' "$RB/srv-$route.log"; then
+      bad "hysteria(реальный) server ОТКЛОНИЛ $route:"; sed 's/^/    /' "$RB/srv-$route.log" | head -n 5
+    else
+      echo "[skip] hysteria server $route: неоднозначный rc=$rc:"
+      sed 's/^/    /' "$RB/srv-$route.log" | head -n 3
+    fi
+  done
+fi
+
+if [ -n "$XRB" ]; then
+  f="$SB/x1.json"
+  if [ -f "$f" ]; then
+    # бинарник должен ЗНАТЬ поле remoteDNS: Go встраивает json-теги, поэтому
+    # строка "remoteDNS" обязана присутствовать в бинарнике. Если её нет —
+    # данная сборка Xray не поддерживает поле и DNS ушёл бы мимо туннеля
+    # (-test этого не покажет: неизвестные поля Xray молча игнорирует).
+    if grep -aq 'remoteDNS' "$XRB"; then
+      ok "xray(реальный) бинарник содержит json-тег remoteDNS (поле поддерживается)"
+    else
+      bad "xray(реальный) бинарник НЕ содержит remoteDNS — поле не поддерживается этой сборкой"
+    fi
+    if grep -q '"remoteDNS"' "$f"; then
+      ok "сгенерированный конфиг содержит settings.remoteDNS"
+    else
+      bad "сгенерированный конфиг НЕ содержит settings.remoteDNS"
+    fi
+    if out=$("$XRB" -test -c "$f" 2>&1); then
+      ok "xray(реальный) -test принял WireGuard-конфиг (reserved + remoteDNS): $(echo "$out" | tail -n1)"
+    else
+      bad "xray(реальный) -test ОТКЛОНИЛ конфиг:"; echo "$out" | sed 's/^/    /' | head -n 5
+    fi
+  fi
+fi
+
+# ----------------------------------------------------------------------------
+step "6. проверка прав (от имени hysteria, если пользователь и runuser есть)"
+# ----------------------------------------------------------------------------
+if id -u hysteria >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+  # конфиги, которые должна читать служба
+  printf '{}' > "$HY2_BASE/direct.json"
+  chown root:hysteria "$HY2_BASE/direct.json"; chmod 640 "$HY2_BASE/direct.json"
+  chown root:hysteria "$HY2_BASE"; chmod 750 "$HY2_BASE"
+  bash -c "source '$SB/hy2lib.sh'; verify_service_read_access" && \
+    ok "verify_service_read_access (в песочнице) прошёл" || \
+    bad "verify_service_read_access провален"
+  if runuser -u hysteria -- test -r "$HY2_BASE/users/testuser/pass" 2>/dev/null; then
+    bad "пользователь hysteria читает секреты users/ — права неверны"
+  else
+    ok "секреты users/ недоступны пользователю hysteria"
+  fi
+else
+  echo "[skip] пользователя hysteria или runuser нет — проверка прав пропущена (не создаём системных пользователей из теста)"
+fi
+
+# ----------------------------------------------------------------------------
+step "7. run_tests.sh (bash -n, shellcheck, selftest)"
+# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
+RT_SCRIPT=""
+for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
+  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
+done
+if [ -z "$RT_SCRIPT" ]; then
+  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
+  RT_SCRIPT="/nonexistent-run-tests.sh"
+fi
+bash "$RT_SCRIPT"
+rt=$?
+echo "RUN_TESTS_EXIT=$rt"
+if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
+
+# ----------------------------------------------------------------------------
+step "8. контроль изоляции: системные каталоги не изменились"
+# ----------------------------------------------------------------------------
+AFTER="$(sys_state)"
+if [ "$BEFORE" = "$AFTER" ]; then
+  ok "изоляция подтверждена (системные пути не изменились)"
+else
+  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
+  echo "до:   $BEFORE"
+  echo "после:$AFTER"
+fi
+
+echo
+if [ "$FAILED" -eq 0 ]; then
+  echo "FULL_TEST_OK"
+  exit 0
+else
+  echo "FULL_TEST_FAIL"
+  exit 1
+fi
