@@ -17,7 +17,7 @@ if [ -z "$ROOT" ]; then
   echo "ROOT_NOT_FOUND: положи run_tests.sh рядом с hy2-manager.sh или в tests/ репозитория" >&2
   exit 1
 fi
-cd "$ROOT"
+cd "$ROOT" || exit 1
 echo "ROOT=$ROOT"
 
 echo "== CRLF check =="
@@ -30,7 +30,7 @@ echo "== bash -n =="
 if bash -n hy2-manager.sh; then echo "SYNTAX_OK"; else echo "SYNTAX_FAIL"; exit 1; fi
 echo "== shellcheck =="
 if command -v shellcheck >/dev/null 2>&1; then
-  if shellcheck -S warning hy2-manager.sh; then echo "SHELLCHECK_OK"; else echo "SHELLCHECK_ISSUES"; fi
+  if shellcheck -S warning hy2-manager.sh tests/run_tests.sh tests/full_test.sh; then echo "SHELLCHECK_OK"; else echo "SHELLCHECK_ISSUES"; fi
 else
   echo "SHELLCHECK_ABSENT"
 fi

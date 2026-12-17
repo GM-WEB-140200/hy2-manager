@@ -38,7 +38,7 @@ python3 xray_check.py        # скачивание Xray v26.11.9 + xray -test �
 ROOT=/mnt/c/.../hy2-manager
 LF_ONLY
 SYNTAX_OK          (bash -n hy2-manager.sh)
-SHELLCHECK_OK      (shellcheck -S warning, shellcheck 0.9.0)
+SHELLCHECK_OK      (shellcheck -S warning: hy2-manager.sh + tests/*.sh; локально 0.9.0, в CI 0.11.0)
 ```
 
 Selftest (18 пунктов):
@@ -186,3 +186,14 @@ FULL_TEST_OK, exit 0
     и исправлено при повторном прогоне в свежей среде).
 11. Побочно: убран UTF-8 BOM, испортивший бы извлечение hy2.py; исправлена
     проверка прав в песочнице (traverse-права).
+12. CI-прогон поймал: имена шагов workflow с двоеточием внутри неэкранированного
+    скаляра (`самотест:`, `песочница:`) ломали YAML — GitHub создавал run
+    со статусом failure и без единого job'а ("mapping values are not allowed
+    here" по PyYAML, строки 43/46). Шаги закавычены, YAML валидируется
+    PyYAML перед публикацией.
+13. CI-прогон поймал strict-ShellCheck 0.11.0 (локально стоял 0.9.0, и он
+    проверял только hy2-manager.sh): SC2164 (`cd` без `|| exit` в обоих
+    tests/*.sh), SC2010 (`ls | grep` в sys_state → заменён на find), SC2034
+    (неиспользуемая REAL_OK). Исправлено; `run_tests.sh` теперь гоняет
+    shellcheck по всем трём скриптам (паритет с CI), все локальные тесты
+    после этого перегнаны заново — PASS.

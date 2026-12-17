@@ -25,7 +25,7 @@ if [ -z "$ROOT" ]; then
   echo "ROOT_NOT_FOUND" >&2
   exit 1
 fi
-cd "$ROOT"
+cd "$ROOT" || exit 1
 echo "ROOT=$ROOT"
 
 SB="$(mktemp -d /tmp/hy2-fulltest.XXXXXX)"
@@ -47,7 +47,7 @@ sys_state(){
     if [ -e "$d" ]; then echo "exists:$d"; else echo "absent:$d"; fi
   done
   if [ -d /etc/systemd/system ]; then
-    ls -1 /etc/systemd/system | grep -E '^(hy2-|xray-warp)' | sort | tr '\n' ' '
+    find /etc/systemd/system -maxdepth 1 \( -name 'hy2-*' -o -name 'xray-warp*' \) -printf '%f\n' 2>/dev/null | sort | tr '\n' ' '
   fi
   echo
 }
@@ -294,7 +294,6 @@ step "5. реальная проверка конфигов настоящими
 # Бинарники скачиваются с официальных GitHub-релизов по зафиксированным
 # версиям, sha256 сверяется с digest из GitHub API того же тега.
 # Если сети нет — шаг честно помечается SKIP (не PASS).
-REAL_OK=0
 RB="$SB/real"; mkdir -p "$RB"
 VH="${HY2_HYSTERIA_VERSION:-app/v2.14.1}"
 VX="${HY2_XRAY_VERSION:-v26.11.9}"
