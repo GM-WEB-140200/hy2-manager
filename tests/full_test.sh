@@ -596,8 +596,7 @@ fi
 rm -rf "$B/bin"/*.prev
 if rollback_bins >/dev/null 2>&1; then echo "C_FAIL: нет *.prev, но rc=0"; else echo "C_OK"; fi
 
-# E: все бинарники восстановились, но systemctl restart вернул ошибку.
-# is-active при этом успешен: rollback всё равно обязан вернуть ошибку.
+# E/F/G: ошибки systemd и штатный запуск включённых служб.
 make_good_set(){
   rm -rf "$B/bin"; mkdir -p "$B/bin"
   for n in hysteria xray wgcf; do
@@ -606,11 +605,12 @@ make_good_set(){
     chmod 755 "$B/bin/$n.prev"
   done
 }
+# E: restart завершился ошибкой, хотя is-active возвращает успех.
 make_good_set
 SYSTEMCTL_MODE=restart-fail
-if rollback_bins >/dev/null 2>&1; then echo "E_FAIL: restart завершился ошибкой, но rc=0"; else echo "E_OK"; fi
+if rollback_bins >/dev/null 2>&1; then echo "E_FAIL: restart вернул ошибку, но rc=0"; else echo "E_OK"; fi
 
-# F: restart вернул 0, но служба не active — тоже ошибка.
+# F: restart успешен, но служба не active — тоже ошибка.
 make_good_set
 SYSTEMCTL_MODE=inactive
 if rollback_bins >/dev/null 2>&1; then echo "F_FAIL: служба не active, но rc=0"; else echo "F_OK"; fi
@@ -618,7 +618,7 @@ if rollback_bins >/dev/null 2>&1; then echo "F_FAIL: служба не active, �
 # G: restart успешен и все включённые службы active — rc=0.
 make_good_set
 SYSTEMCTL_MODE=ok
-if rollback_bins >/dev/null 2>&1; then echo "G_OK"; else echo "G_FAIL: исправный restart был признан ошибкой"; fi
+if rollback_bins >/dev/null 2>&1; then echo "G_OK"; else echo "G_FAIL: исправный restart признан ошибкой"; fi
 EOF
 bash "$SB/rbt.sh" > "$SB/rbt.out" 2>&1
 if grep -q '^A_OK$' "$SB/rbt.out" &&
@@ -629,305 +629,7 @@ if grep -q '^A_OK$' "$SB/rbt.out" &&
    grep -q '^F_OK$' "$SB/rbt.out" &&
    grep -q '^G_OK$' "$SB/rbt.out" &&
    ! grep -q 'FAIL' "$SB/rbt.out"; then
-  ok "rollback_bins: восстановление файлов + ошибки restart/inactive + успешный restart проверены"
-else
-  bad "rollback_bins ведёт себя неверно:"
-  sed 's/^/    /' "$SB/rbt.out"
-fi
-
-# ----------------------------------------------------------------------------
-step "7. run_tests.sh (bash -n, shellcheck, selftest)"
-# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
-RT_SCRIPT=""
-for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
-  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
-done
-if [ -z "$RT_SCRIPT" ]; then
-  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
-  RT_SCRIPT="/nonexistent-run-tests.sh"
-fi
-bash "$RT_SCRIPT"
-rt=$?
-echo "RUN_TESTS_EXIT=$rt"
-if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
-
-# ----------------------------------------------------------------------------
-step "8. контроль изоляции: системные каталоги не изменились"
-# ----------------------------------------------------------------------------
-AFTER="$(sys_state)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  ok "изоляция подтверждена (системные пути не изменились)"
-else
-  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
-  echo "до:   $BEFORE"
-  echo "после:$AFTER"
-fi
-
-echo
-if [ "$FAILED" -eq 0 ]; then
-  echo "FULL_TEST_OK"
-  exit 0
-else
-  echo "FULL_TEST_FAIL"
-  exit 1
-fi
- "$SB/rbt.out" && grep -q '^B_OK
-else
-  bad "rollback_bins ведёт себя неверно:"
-  sed 's/^/    /' "$SB/rbt.out"
-fi
-
-# ----------------------------------------------------------------------------
-step "7. run_tests.sh (bash -n, shellcheck, selftest)"
-# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
-RT_SCRIPT=""
-for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
-  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
-done
-if [ -z "$RT_SCRIPT" ]; then
-  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
-  RT_SCRIPT="/nonexistent-run-tests.sh"
-fi
-bash "$RT_SCRIPT"
-rt=$?
-echo "RUN_TESTS_EXIT=$rt"
-if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
-
-# ----------------------------------------------------------------------------
-step "8. контроль изоляции: системные каталоги не изменились"
-# ----------------------------------------------------------------------------
-AFTER="$(sys_state)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  ok "изоляция подтверждена (системные пути не изменились)"
-else
-  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
-  echo "до:   $BEFORE"
-  echo "после:$AFTER"
-fi
-
-echo
-if [ "$FAILED" -eq 0 ]; then
-  echo "FULL_TEST_OK"
-  exit 0
-else
-  echo "FULL_TEST_FAIL"
-  exit 1
-fi
- "$SB/rbt.out" && grep -q '^D_OK
-else
-  bad "rollback_bins ведёт себя неверно:"
-  sed 's/^/    /' "$SB/rbt.out"
-fi
-
-# ----------------------------------------------------------------------------
-step "7. run_tests.sh (bash -n, shellcheck, selftest)"
-# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
-RT_SCRIPT=""
-for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
-  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
-done
-if [ -z "$RT_SCRIPT" ]; then
-  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
-  RT_SCRIPT="/nonexistent-run-tests.sh"
-fi
-bash "$RT_SCRIPT"
-rt=$?
-echo "RUN_TESTS_EXIT=$rt"
-if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
-
-# ----------------------------------------------------------------------------
-step "8. контроль изоляции: системные каталоги не изменились"
-# ----------------------------------------------------------------------------
-AFTER="$(sys_state)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  ok "изоляция подтверждена (системные пути не изменились)"
-else
-  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
-  echo "до:   $BEFORE"
-  echo "после:$AFTER"
-fi
-
-echo
-if [ "$FAILED" -eq 0 ]; then
-  echo "FULL_TEST_OK"
-  exit 0
-else
-  echo "FULL_TEST_FAIL"
-  exit 1
-fi
- "$SB/rbt.out" \
-   && grep -q '^C_OK
-else
-  bad "rollback_bins ведёт себя неверно:"
-  sed 's/^/    /' "$SB/rbt.out"
-fi
-
-# ----------------------------------------------------------------------------
-step "7. run_tests.sh (bash -n, shellcheck, selftest)"
-# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
-RT_SCRIPT=""
-for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
-  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
-done
-if [ -z "$RT_SCRIPT" ]; then
-  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
-  RT_SCRIPT="/nonexistent-run-tests.sh"
-fi
-bash "$RT_SCRIPT"
-rt=$?
-echo "RUN_TESTS_EXIT=$rt"
-if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
-
-# ----------------------------------------------------------------------------
-step "8. контроль изоляции: системные каталоги не изменились"
-# ----------------------------------------------------------------------------
-AFTER="$(sys_state)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  ok "изоляция подтверждена (системные пути не изменились)"
-else
-  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
-  echo "до:   $BEFORE"
-  echo "после:$AFTER"
-fi
-
-echo
-if [ "$FAILED" -eq 0 ]; then
-  echo "FULL_TEST_OK"
-  exit 0
-else
-  echo "FULL_TEST_FAIL"
-  exit 1
-fi
- "$SB/rbt.out" && grep -q '^E_OK
-else
-  bad "rollback_bins ведёт себя неверно:"
-  sed 's/^/    /' "$SB/rbt.out"
-fi
-
-# ----------------------------------------------------------------------------
-step "7. run_tests.sh (bash -n, shellcheck, selftest)"
-# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
-RT_SCRIPT=""
-for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
-  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
-done
-if [ -z "$RT_SCRIPT" ]; then
-  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
-  RT_SCRIPT="/nonexistent-run-tests.sh"
-fi
-bash "$RT_SCRIPT"
-rt=$?
-echo "RUN_TESTS_EXIT=$rt"
-if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
-
-# ----------------------------------------------------------------------------
-step "8. контроль изоляции: системные каталоги не изменились"
-# ----------------------------------------------------------------------------
-AFTER="$(sys_state)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  ok "изоляция подтверждена (системные пути не изменились)"
-else
-  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
-  echo "до:   $BEFORE"
-  echo "после:$AFTER"
-fi
-
-echo
-if [ "$FAILED" -eq 0 ]; then
-  echo "FULL_TEST_OK"
-  exit 0
-else
-  echo "FULL_TEST_FAIL"
-  exit 1
-fi
- "$SB/rbt.out" \
-   && grep -q '^F_OK
-else
-  bad "rollback_bins ведёт себя неверно:"
-  sed 's/^/    /' "$SB/rbt.out"
-fi
-
-# ----------------------------------------------------------------------------
-step "7. run_tests.sh (bash -n, shellcheck, selftest)"
-# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
-RT_SCRIPT=""
-for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
-  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
-done
-if [ -z "$RT_SCRIPT" ]; then
-  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
-  RT_SCRIPT="/nonexistent-run-tests.sh"
-fi
-bash "$RT_SCRIPT"
-rt=$?
-echo "RUN_TESTS_EXIT=$rt"
-if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
-
-# ----------------------------------------------------------------------------
-step "8. контроль изоляции: системные каталоги не изменились"
-# ----------------------------------------------------------------------------
-AFTER="$(sys_state)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  ok "изоляция подтверждена (системные пути не изменились)"
-else
-  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
-  echo "до:   $BEFORE"
-  echo "после:$AFTER"
-fi
-
-echo
-if [ "$FAILED" -eq 0 ]; then
-  echo "FULL_TEST_OK"
-  exit 0
-else
-  echo "FULL_TEST_FAIL"
-  exit 1
-fi
- "$SB/rbt.out" && grep -q '^G_OK
-else
-  bad "rollback_bins ведёт себя неверно:"
-  sed 's/^/    /' "$SB/rbt.out"
-fi
-
-# ----------------------------------------------------------------------------
-step "7. run_tests.sh (bash -n, shellcheck, selftest)"
-# run_tests.sh ищем относительно самого скрипта и ROOT (не зависит от CWD и раскладки)
-RT_SCRIPT=""
-for cand in "$SCRIPT_DIR/tests/run_tests.sh" "$SCRIPT_DIR/run_tests.sh" "$ROOT/tests/run_tests.sh" "$ROOT/run_tests.sh"; do
-  if [ -f "$cand" ]; then RT_SCRIPT="$cand"; break; fi
-done
-if [ -z "$RT_SCRIPT" ]; then
-  bad "run_tests.sh не найден ни в $SCRIPT_DIR, ни в $ROOT"
-  RT_SCRIPT="/nonexistent-run-tests.sh"
-fi
-bash "$RT_SCRIPT"
-rt=$?
-echo "RUN_TESTS_EXIT=$rt"
-if [ "$rt" -ne 0 ]; then bad "run_tests.sh завершился с ошибкой"; fi
-
-# ----------------------------------------------------------------------------
-step "8. контроль изоляции: системные каталоги не изменились"
-# ----------------------------------------------------------------------------
-AFTER="$(sys_state)"
-if [ "$BEFORE" = "$AFTER" ]; then
-  ok "изоляция подтверждена (системные пути не изменились)"
-else
-  bad "СИСТЕМНЫЕ КАТАЛОГИ ИЗМЕНИЛИСЬ"
-  echo "до:   $BEFORE"
-  echo "после:$AFTER"
-fi
-
-echo
-if [ "$FAILED" -eq 0 ]; then
-  echo "FULL_TEST_OK"
-  exit 0
-else
-  echo "FULL_TEST_FAIL"
-  exit 1
-fi
- "$SB/rbt.out" \
-   && ! grep -q 'FAIL' "$SB/rbt.out"; then
-  ok "rollback_bins: восстановление файлов + ошибки restart/inactive + успешный restart проверены"
+  ok "rollback_bins: восстановление файлов + restart failures + active check проверены"
 else
   bad "rollback_bins ведёт себя неверно:"
   sed 's/^/    /' "$SB/rbt.out"
