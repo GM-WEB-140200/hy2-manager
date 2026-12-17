@@ -4,7 +4,8 @@
 # Гарантии изоляции:
 #   - все файлы (конфиги, пользователи, юниты, hy2.py) создаются в tmp-каталоге;
 #   - реальные пути переопределены через HY2_BASE / HY2_UNIT_DIR / HY2_LIB_DIR
-#     / HY2_SELF_BIN (эта возможность есть в самом hy2-manager.sh);
+#     / HY2_SELF_BIN / HY2_BACKUP_DIR (эта возможность есть в самом
+#     hy2-manager.sh);
 #   - /etc/hysteria, /etc/systemd/system, /usr/local не читаются и не пишутся;
 #   - в конце проверяется, что системные каталоги не изменились;
 #   - повторный запуск безопасен (каждый раз новая песочница, cleanup в trap).
@@ -32,6 +33,9 @@ SB="$(mktemp -d /tmp/hy2-fulltest.XXXXXX)"
 # 755, чтобы пользователь hysteria (проверка прав) мог пройти по дереву
 # песочницы; секреты внутри закрыты своими правами (users/ — 700)
 chmod 755 "$SB"
+# SB передаётся дочерним тест-скриптам (ech.sh, rbt.sh) через окружение:
+# экспортируем сразу, а не префиксом «SB="$SB" cmd» — это SC2097/SC2098
+export SB
 cleanup(){ rm -rf "$SB"; }
 trap cleanup EXIT
 
@@ -39,12 +43,24 @@ export HY2_BASE="$SB/etc-hysteria"
 export HY2_UNIT_DIR="$SB/systemd-units"
 export HY2_LIB_DIR="$SB/lib"
 export HY2_SELF_BIN="$SB/bin/hy2-manager"
+# бэкапы тоже только в песочнице: setup_dirs создаёт "$BACKUP_DIR", и он
+# обязан оказаться здесь, а не в /var/backups/hy2-manager
+export HY2_BACKUP_DIR="$SB/backups"
 mkdir -p "$HY2_UNIT_DIR" "$HY2_LIB_DIR" "$SB/bin"
 
 # --- контроль изоляции: системные каталоги не должны появиться/измениться ---
 sys_state(){
-  for d in /etc/hysteria /usr/local/lib/hy2-manager /usr/local/bin/hy2-manager; do
-    if [ -e "$d" ]; then echo "exists:$d"; else echo "absent:$d"; fi
+  for d in /etc/hysteria /usr/local/lib/hy2-manager /usr/local/bin/hy2-manager /var/backups/hy2-manager; do
+    if [ -e "$d" ]; then
+      echo "exists:$d"
+      # отпечаток верхнего уровня: замечаем не только создание каталога,
+      # но и появление/удаление файлов в нём во время теста
+      if [ -d "$d" ]; then
+        find "$d" -maxdepth 1 -printf '%f\n' 2>/dev/null | sort | sha256sum | awk '{print "content:"$1}'
+      fi
+    else
+      echo "absent:$d"
+    fi
   done
   if [ -d /etc/systemd/system ]; then
     find /etc/systemd/system -maxdepth 1 \( -name 'hy2-*' -o -name 'xray-warp*' \) -printf '%f\n' 2>/dev/null | sort | tr '\n' ' '
@@ -306,6 +322,31 @@ rc=$?
 if [ "$rc" -eq 0 ]; then ok "CLI-проверки пройдены"; else bad "CLI-проверки провалены (код $rc)"; fi
 
 # ----------------------------------------------------------------------------
+step "4b. каскад: ссылка с ech отклоняется ДО изменения конфигурации"
+# ----------------------------------------------------------------------------
+cat > "$SB/ech.sh" <<'EOF'
+set -u
+SB="${SB:?}"
+source "$SB/hy2lib.sh" || exit 9
+systemctl(){ return 1; }   # службы в песочнице не трогаем
+rc=0
+printf 'hysteria2://pw@second.example:443/?sni=second.example&ech=tokens123\n' | cascade_setup_hy2 || rc=$?
+echo "RC=$rc"
+if [ -e "$HY2_BASE/cascade/upstream.uri" ] || [ -e "$HY2_BASE/cascade/upstream.json" ]; then
+  echo "LEAK: конфигурация каскада создана несмотря на ech"
+else
+  echo "CLEAN"
+fi
+EOF
+bash "$SB/ech.sh" > "$SB/ech.out" 2>&1
+if grep -q '^RC=1$' "$SB/ech.out" && grep -q '^CLEAN$' "$SB/ech.out" && ! grep -q '^LEAK' "$SB/ech.out"; then
+  ok "ech в upstream-ссылке -> настройка отменена (rc=1), конфигурация не создана"
+else
+  bad "каскад с ech должен отклоняться без изменения конфигурации:"
+  sed 's/^/    /' "$SB/ech.out"
+fi
+
+# ----------------------------------------------------------------------------
 step "5. реальная проверка конфигов настоящими Hysteria 2 и Xray"
 # ----------------------------------------------------------------------------
 # Бинарники скачиваются с официальных GitHub-релизов по зафиксированным
@@ -461,23 +502,96 @@ if [ -n "$XRB" ]; then
 fi
 
 # ----------------------------------------------------------------------------
-step "6. проверка прав (от имени hysteria, если пользователь и runuser есть)"
+step "6. проверка прав (от имени фактического служебного пользователя HY2_USER)"
 # ----------------------------------------------------------------------------
-if id -u hysteria >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
-  # конфиги, которые должна читать служба
+# Имя пользователя берём из HY2_USER: на реальной установке это hysteria,
+# в CI/песочнице — существующий непривилегированный пользователь (daemon),
+# выбранный на шаге 2. Проверка обязана РЕАЛЬНО выполняться (runuser),
+# а не пропускаться, если под рукой есть любой непривилегированный пользователь.
+SVC_USER="${HY2_USER:-hysteria}"
+if id -u "$SVC_USER" >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+  # конфиг, который должна читать служба
   printf '{}' > "$HY2_BASE/direct.json"
-  chown root:hysteria "$HY2_BASE/direct.json"; chmod 640 "$HY2_BASE/direct.json"
-  chown root:hysteria "$HY2_BASE"; chmod 750 "$HY2_BASE"
+  chown root:"$SVC_USER" "$HY2_BASE/direct.json"; chmod 640 "$HY2_BASE/direct.json"
+  chown root:"$SVC_USER" "$HY2_BASE"; chmod 750 "$HY2_BASE"
   bash -c "source '$SB/hy2lib.sh'; verify_service_read_access" && \
-    ok "verify_service_read_access (в песочнице) прошёл" || \
+    ok "verify_service_read_access (в песочнице, от $SVC_USER) прошёл" || \
     bad "verify_service_read_access провален"
-  if runuser -u hysteria -- test -r "$HY2_BASE/users/testuser/pass" 2>/dev/null; then
-    bad "пользователь hysteria читает секреты users/ — права неверны"
+  if runuser -u "$SVC_USER" -- test -r "$HY2_BASE/users/testuser/pass" 2>/dev/null; then
+    bad "пользователь $SVC_USER читает секреты users/ — права неверны"
   else
-    ok "секреты users/ недоступны пользователю hysteria"
+    ok "секреты users/ недоступны пользователю $SVC_USER"
+  fi
+  if runuser -u "$SVC_USER" -- test -r "$HY2_BASE/direct.json" 2>/dev/null; then
+    ok "конфиг direct.json читается пользователем $SVC_USER"
+  else
+    bad "конфиг direct.json НЕ читается пользователем $SVC_USER"
   fi
 else
-  echo "[skip] пользователя hysteria или runuser нет — проверка прав пропущена (не создаём системных пользователей из теста)"
+  echo "[skip] пользователя $SVC_USER или runuser нет — проверка прав пропущена (не создаём системных пользователей из теста)"
+fi
+
+# ----------------------------------------------------------------------------
+step "6b. rollback_bins: частичный откат обязан возвращать ошибку"
+# ----------------------------------------------------------------------------
+cat > "$SB/rbt.sh" <<'EOF'
+set -u
+SB="${SB:?}"
+# пути бинарников подменяем ДО source: hy2lib читает их из HY2_*_BIN при загрузке
+export HY2_HY_BIN="$SB/rbt/bin/hysteria"
+export HY2_XRAY_BIN="$SB/rbt/bin/xray"
+export HY2_WGCF_BIN="$SB/rbt/bin/wgcf"
+source "$SB/hy2lib.sh" || exit 9
+systemctl(){ return 1; }  # службы в песочнице не трогаем
+sleep(){ :; }             # без реальных ожиданий
+B="$SB/rbt"
+rm -rf "$B"; mkdir -p "$B/bin"
+mk_new(){ printf '#!/bin/sh\necho new-%s\n' "$1" > "$B/bin/$1"; chmod 755 "$B/bin/$1"; }
+for n in hysteria xray wgcf; do
+  mk_new "$n"
+  printf '#!/bin/sh\necho old-%s\n' "$n" > "$B/bin/$n.prev"
+  chmod 755 "$B/bin/$n.prev"
+done
+# A: все три *.prev восстанавливаются -> rc=0, содержимое = old
+if rollback_bins >/dev/null 2>&1; then echo "A_OK"; else echo "A_FAIL"; fi
+for n in hysteria xray wgcf; do grep -q "old-$n" "$B/bin/$n" || echo "A_CONTENT_FAIL:$n"; done
+# заново делаем «обновлённые» бинарники (A перезаписал их из *.prev)
+for n in hysteria xray wgcf; do mk_new "$n"; done
+# B: один *.prev ломаем (каталог вместо файла) — восстановить из него нельзя,
+# два других восстанавливаются: откат ЧАСТИЧНЫЙ -> обязан вернуть ошибку
+rm -f "$B/bin/xray.prev"; mkdir "$B/bin/xray.prev"
+if rollback_bins >/dev/null 2>&1; then
+  echo "B_FAIL: rollback вернул 0 при частичном восстановлении"
+else
+  echo "B_OK"
+fi
+grep -q "new-xray" "$B/bin/xray" || echo "B_CONTENT_FAIL: xray изменён при неудавшемся восстановлении"
+# D: бэкапы целы, но ЗАМЕНА одного бинарника падает (цель — каталог, install
+# не может перезаписать): восстановление не подтверждено -> обязана быть ошибка
+rm -rf "$B/bin"
+mkdir -p "$B/bin"
+for n in hysteria xray wgcf; do
+  mk_new "$n"
+  printf '#!/bin/sh\necho old-%s\n' "$n" > "$B/bin/$n.prev"
+  chmod 755 "$B/bin/$n.prev"
+done
+rm -f "$B/bin/xray"; mkdir "$B/bin/xray"
+if rollback_bins >/dev/null 2>&1; then
+  echo "D_FAIL: rollback вернул 0 при ошибке замены бинарника"
+else
+  echo "D_OK"
+fi
+# C: ни одного *.prev -> откат невозможен -> ошибка, а не «успех»
+rm -rf "$B/bin"/*.prev
+if rollback_bins >/dev/null 2>&1; then echo "C_FAIL: нет *.prev, но rc=0"; else echo "C_OK"; fi
+EOF
+bash "$SB/rbt.sh" > "$SB/rbt.out" 2>&1
+if grep -q '^A_OK$' "$SB/rbt.out" && grep -q '^B_OK$' "$SB/rbt.out" && grep -q '^D_OK$' "$SB/rbt.out" \
+   && grep -q '^C_OK$' "$SB/rbt.out" && ! grep -q 'FAIL' "$SB/rbt.out"; then
+  ok "rollback_bins: полный откат=0, битый/частичный/упавшая замена/нет *.prev=ошибка"
+else
+  bad "rollback_bins ведёт себя неверно:"
+  sed 's/^/    /' "$SB/rbt.out"
 fi
 
 # ----------------------------------------------------------------------------

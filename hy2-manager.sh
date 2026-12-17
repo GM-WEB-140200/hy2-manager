@@ -154,6 +154,7 @@ def parse_hy2(uri):
         "ok": False, "scheme": None, "host": None, "port": None,
         "username": None, "password": None, "sni": None, "insecure": False,
         "pinSHA256": None, "obfs": None, "obfs_password": None, "ech": None,
+        "ech_present": False,
         "unknown_params": [], "fragment": None, "error": None,
     }
     if not uri or not isinstance(uri, str):
@@ -216,6 +217,9 @@ def parse_hy2(uri):
         elif k == "obfs-password":
             res["obfs_password"] = v or None
         elif k == "ech":
+            # сам факт присутствия ech фиксируется даже с пустым значением:
+            # решение «продолжать или нет» принимает вызывающий код, а не парсер
+            res["ech_present"] = True
             res["ech"] = v or None
         else:
             res["unknown_params"].append(k)
@@ -565,6 +569,11 @@ def selftest():
          {"ok": True, "obfs": "gecko", "obfs_password": "gp"}),
         ("hysteria2://pw@h.example/?insecure=1&pinSHA256=AbCdEf01",
          {"ok": True, "insecure": True, "pinSHA256": "AbCdEf01"}),
+        # ech фиксируется как присутствующий (даже с пустым значением):
+        # вызывающий код обязан отменить настройку, а не молча потерять параметр
+        ("hysteria2://pw@h.example/?sni=h.example&ech=tok123&obfs=salamander&obfs-password=op",
+         {"ok": True, "ech_present": True, "ech": "tok123", "obfs": "salamander"}),
+        ("hysteria2://pw@h.example/?ech=", {"ok": True, "ech_present": True, "ech": None}),
     ]
     passed = failed = 0
     for uri, expect in cases:
@@ -729,6 +738,7 @@ def main():
                   "has_user": p["username"] is not None, "sni": p["sni"],
                   "insecure": p["insecure"], "has_pin": bool(p["pinSHA256"]),
                   "obfs": p["obfs"], "ech": p["ech"],
+                  "ech_present": p["ech_present"],
                   "unknown_params": p["unknown_params"]})
         else:
             emit({"ok": False, "error": p["error"]})
@@ -1688,20 +1698,27 @@ cascade_setup_hy2(){
     err "Не удалось разобрать ссылку"
     return 1
   fi
-  read -r p_ok p_host p_port p_hasuser p_sni p_insec p_haspin p_obfs p_ech p_unknown < <(python3 -c '
+  read -r p_ok p_host p_port p_hasuser p_sni p_insec p_haspin p_obfs p_echpresent p_unknown < <(python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 print(d.get("ok"), d.get("host"), d.get("port"), d.get("has_user"),
       d.get("sni"), d.get("insecure"), d.get("has_pin"), d.get("obfs"),
-      d.get("ech"), ",".join(d.get("unknown_params", [])))
+      d.get("ech_present"), ",".join(d.get("unknown_params", [])))
 ' "$summary") || true
   if [ "$p_ok" != "True" ]; then
     err "Ссылка некорректна: $p_host $p_port"
     return 1
   fi
   info "Upstream: ${p_host}:${p_port}  sni=${p_sni:-?}  obfs=${p_obfs:-нет}  user=${p_hasuser}"
-  if [ -n "$p_ech" ] && [ "$p_ech" != "None" ]; then
-    warn "Параметр ech в ссылке не поддерживается этой сборкой — подключение будет создано без ECH."
+  # ECH: официальный клиент Hysteria 2 не поддерживает ECH в своём конфиге.
+  # Молча продолжать без ech нельзя — подключение может не заработать, а
+  # пользователь узнает об этом только по нерабочему маршруту. Отменяем всё
+  # ДО каких-либо изменений конфигурации.
+  if [ "$p_echpresent" = "True" ]; then
+    err "В upstream-ссылке есть параметр ech, но клиент Hysteria 2 не поддерживает ECH."
+    err "Настройка отменена, конфигурация не изменена. Используй upstream без ECH"
+    err "или убери ech из ссылки, только если второй сервер реально его не требует."
+    return 1
   fi
   if [ -n "$p_unknown" ] && [ "$p_unknown" != "None" ]; then
     warn "В ссылке есть не поддерживаемые параметры: $(echo "$p_unknown" | tr ',' ' ')"
@@ -2461,8 +2478,12 @@ update_components(){
   rm -rf "$tmpd"
   if [ -n "$failed" ]; then
     err "$failed не удалась — ОТКАТ всех уже заменённых бинарников"
-    rollback_bins || true
-    err "Откат выполнен — система в прежнем состоянии. Обновление НЕ применено."
+    if rollback_bins; then
+      err "Откат выполнен — система в прежнем состоянии. Обновление НЕ применено."
+    else
+      err "ОТКАТ ЗАВЕРШИЛСЯ С ОШИБКАМИ — проверь бинарники вручную:"
+      err "  ls -l '$HY_BIN' '$XRAY_BIN' '$WGCF_BIN'*.prev"
+    fi
     return 1
   fi
   record_versions
@@ -2482,16 +2503,20 @@ update_components(){
   if [ -n "$bad_restart" ] || [ -n "$bad_active" ]; then
     err "После обновления НЕ работают:$bad_restart$bad_active"
     err "ОТКАТ всех бинарников на предыдущие версии (*.prev)"
-    rollback_bins || true
-    local still_bad="" 
-    for svc in xray-warp hy2-direct hy2-warp hy2-upstream hy2-cascade; do
-      systemctl is-enabled "$svc" >/dev/null 2>&1 || continue
-      systemctl is-active --quiet "$svc" || still_bad="$still_bad $svc"
-    done
-    if [ -z "$still_bad" ]; then
-      warn "Откат выполнен, все службы работают. Обновление НЕ применено."
+    if rollback_bins; then
+      local still_bad=""
+      for svc in xray-warp hy2-direct hy2-warp hy2-upstream hy2-cascade; do
+        systemctl is-enabled "$svc" >/dev/null 2>&1 || continue
+        systemctl is-active --quiet "$svc" || still_bad="$still_bad $svc"
+      done
+      if [ -z "$still_bad" ]; then
+        warn "Откат выполнен, все службы работают. Обновление НЕ применено."
+      else
+        err "Откат выполнен, но НЕ восстановились:$still_bad — проверь journalctl -u <служба>"
+      fi
     else
-      err "Откат выполнен, но НЕ восстановились:$still_bad — проверь journalctl -u <служба>"
+      err "ОТКАТ ЗАВЕРШИЛСЯ С ОШИБКАМИ (частичное восстановление) — проверь вручную:"
+      err "  ls -l '$HY_BIN' '$XRAY_BIN' '$WGCF_BIN'*.prev"
     fi
     return 1
   fi
@@ -2499,20 +2524,34 @@ update_components(){
 }
 
 rollback_bins(){
-  # Восстанавливает бинарники из *.prev и перезапускает службы
-  local b any=0
+  # Восстанавливает бинарники из *.prev и перезапускает службы.
+  # Успех — ТОЛЬКО если каждый найденный *.prev реально восстановлен
+  # (целевой бинарник существует и исполняем). Частичный откат и отсутствие
+  # *.prev — ошибка; вызывающий код обязан сообщать об этом, а не о успехе.
+  local b failed="" restored=0
   for b in "$HY_BIN" "$XRAY_BIN" "$WGCF_BIN"; do
-    if [ -f "$b.prev" ]; then
-      if install -m 755 "$b.prev" "$b"; then
-        ok "восстановлен $(basename "$b") из .prev"
-        any=1
-      else
-        err "не удалось восстановить $b из .prev"
-      fi
+    [ -e "$b.prev" ] || continue
+    if [ ! -f "$b.prev" ]; then
+      # бэкап есть, но это не обычный файл — восстановить из него нельзя
+      err "повреждённый бэкап $(basename "$b").prev — восстановление невозможно"
+      failed="$failed $(basename "$b")"
+      continue
+    fi
+    if install -m 755 "$b.prev" "$b" && [ -f "$b" ] && [ -x "$b" ]; then
+      ok "восстановлен $(basename "$b") из .prev"
+      restored=$((restored + 1))
+    else
+      err "НЕ удалось восстановить $(basename "$b") из .prev"
+      failed="$failed $(basename "$b")"
     fi
   done
-  if [ "$any" = 0 ]; then
+  if [ "$restored" -eq 0 ]; then
     warn "*.prev не найдены — откатывать нечего"
+    return 1
+  fi
+  if [ -n "$failed" ]; then
+    err "Откат ЧАСТИЧНЫЙ, не восстановлены:$failed — проверь вручную:"
+    err "  ls -l '$HY_BIN' '$XRAY_BIN' '$WGCF_BIN'"
     return 1
   fi
   record_versions
