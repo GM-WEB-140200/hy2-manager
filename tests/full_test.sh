@@ -142,8 +142,9 @@ if grep -q '^Requires=xray-warp.service' "$U/hy2-warp.service" \
 else
   bad "systemd-зависимости неверны"
 fi
+SVC_USER="${HY2_USER:-hysteria}"
 if grep -q 'ProtectSystem=strict' "$U/hy2-direct.service" \
-   && grep -q 'User=hysteria' "$U/hy2-direct.service" \
+   && grep -q "User=$SVC_USER" "$U/hy2-direct.service" \
    && grep -q "ReadWritePaths=$HY2_BASE" "$U/hy2-direct.service"; then
   ok "harden-директивы юнитов на месте (User, ProtectSystem, ReadWritePaths)"
 else
