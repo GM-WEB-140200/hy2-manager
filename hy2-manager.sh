@@ -2591,7 +2591,8 @@ do_install(){
   verify_service_read_access || return 1
 
   ok "Установка завершена."
-  info "Дальше: меню 7 — WARP, меню 8 — каскад, меню 6 — маршруты, 'hy2-manager selftest' — проверки."
+  info "Открыть меню: sudo hy2-manager"
+  info "Дальше: пункт 7 — WARP, пункт 8 — каскад, пункт 6 — маршруты; самопроверка: sudo hy2-manager selftest."
 }
 
 update_components(){
