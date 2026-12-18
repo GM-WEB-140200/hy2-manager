@@ -45,6 +45,13 @@ UNIT_DIR="${HY2_UNIT_DIR:-/etc/systemd/system}"
 HY_BIN="${HY2_HY_BIN:-/usr/local/bin/hysteria}"
 XRAY_BIN="${HY2_XRAY_BIN:-/usr/local/bin/xray}"
 WGCF_BIN="${HY2_WGCF_BIN:-/usr/local/bin/wgcf}"
+# Custom wgcf is built from a pinned upstream commit with only ApiUrl changed.
+WGCF_API_BIN="${HY2_WGCF_API_BIN:-$LIB_DIR/wgcf-api-devices}"
+WGCF_API_MARKER="${HY2_WGCF_API_MARKER:-$LIB_DIR/wgcf-api-devices.commit}"
+WGCF_SOURCE_COMMIT="de6bba7147dc965a1b8e4de113a709750697ccea"
+WGCF_API_HOST="api.devices.cloudflare.com"
+GO_TOOLCHAIN_VERSION="1.27.5"
+GO_TOOLCHAIN_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
 HY_USER="${HY2_USER:-hysteria}"
 
 PORT_DIRECT=443
@@ -1497,6 +1504,91 @@ install_wgcf_bin(){
   gh_download ViRb3 wgcf "$VER_WGCF" '^wgcf_.*linux_amd64$' "$dst"
 }
 
+# wgcf v2.3.1 hardcodes api.cloudflareclient.com in cloudflare.ApiUrl.
+# Build the same pinned upstream source with that single hostname changed:
+# api.devices.cloudflare.com serves the same WARP v0a5641 API and is reachable
+# from networks where the legacy hostname's TLS SNI is filtered.
+install_wgcf_api_compat(){
+  if [ -x "$WGCF_API_BIN" ] \
+     && [ "$(cat "$WGCF_API_MARKER" 2>/dev/null || true)" = "$WGCF_SOURCE_COMMIT" ]; then
+    return 0
+  fi
+
+  info "Собираю wgcf с доступным API-хостом Cloudflare ($WGCF_API_HOST)..."
+  if ! (
+    set -Eeuo pipefail
+    local build_dir go_archive source_archive go_root src_dir go_bin
+    build_dir=$(mktemp -d "${TMPDIR:-/tmp}/hy2-wgcf-api.XXXXXX")
+    trap 'rm -rf "$build_dir"' EXIT
+
+    case "$(uname -m)" in
+      x86_64|amd64) ;;
+      *) echo "Сборка совместима только с Linux x86_64" >&2; exit 1 ;;
+    esac
+
+    go_archive="go${GO_TOOLCHAIN_VERSION}.linux-amd64.tar.gz"
+    source_archive="wgcf-${WGCF_SOURCE_COMMIT}.tar.gz"
+    curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+      --retry 2 --retry-delay 2 \
+      --output "$build_dir/$go_archive" "https://go.dev/dl/$go_archive"
+    printf '%s  %s\n' "$GO_TOOLCHAIN_SHA256" "$build_dir/$go_archive" | sha256sum --check -
+
+    mkdir "$build_dir/go-root"
+    tar -xzf "$build_dir/$go_archive" -C "$build_dir/go-root"
+    go_root="$build_dir/go-root/go"
+    go_bin="$go_root/bin/go"
+
+    curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+      --retry 2 --retry-delay 2 \
+      --output "$build_dir/$source_archive" \
+      "https://github.com/ViRb3/wgcf/archive/$WGCF_SOURCE_COMMIT.tar.gz"
+    mkdir "$build_dir/src"
+    tar -xzf "$build_dir/$source_archive" -C "$build_dir/src"
+    src_dir=$(find "$build_dir/src" -mindepth 1 -maxdepth 1 -type d -name 'wgcf-*' -print -quit)
+    [ -n "$src_dir" ] || { echo "Не найден каталог исходников wgcf" >&2; exit 1; }
+
+    python3 - "$src_dir/cloudflare/api.go" "$WGCF_API_HOST" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+host = sys.argv[2]
+src = path.read_text(encoding="utf-8")
+old = 'ApiUrl                  = "https://api.cloudflareclient.com"'
+new = 'ApiUrl                  = "https://' + host + '"'
+if src.count(old) != 1:
+    raise SystemExit("Не найден единственный ожидаемый ApiUrl в wgcf/cloudflare/api.go")
+path.write_text(src.replace(old, new, 1), encoding="utf-8")
+PY
+
+    mkdir -p "$build_dir/gomodcache" "$build_dir/gocache"
+    (
+      cd "$src_dir"
+      export GOTOOLCHAIN=local GOMAXPROCS=1 GOGC=30 GOMEMLIMIT=420MiB
+      export GOFLAGS="-p=1" GOPROXY="https://proxy.golang.org,direct"
+      export GOMODCACHE="$build_dir/gomodcache" GOCACHE="$build_dir/gocache"
+      "$go_bin" build -trimpath -ldflags="-s -w" -o "$build_dir/wgcf-api-devices" .
+    )
+
+    python3 - "$build_dir/wgcf-api-devices" "$WGCF_API_HOST" <<'PY'
+import pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+host = sys.argv[2].encode()
+if host not in data:
+    raise SystemExit("Собранный wgcf не содержит альтернативный API-хост")
+PY
+    "$build_dir/wgcf-api-devices" --help >/dev/null
+    install -d -m 755 "$(dirname "$WGCF_API_BIN")"
+    install -m 755 "$build_dir/wgcf-api-devices" "${WGCF_API_BIN}.new.$$"
+    mv -f "${WGCF_API_BIN}.new.$$" "$WGCF_API_BIN"
+    printf '%s\n' "$WGCF_SOURCE_COMMIT" > "${WGCF_API_MARKER}.new.$$"
+    chmod 644 "${WGCF_API_MARKER}.new.$$"
+    mv -f "${WGCF_API_MARKER}.new.$$" "$WGCF_API_MARKER"
+  ); then
+    err "Не удалось собрать совместимый wgcf. Оригинальный бинарник не изменён."
+    return 1
+  fi
+  ok "wgcf собран; API: https://$WGCF_API_HOST"
+}
+
 # ----------------------------------------------------------------------------
 #  WARP: wgcf-регистрация + Xray WireGuard -> локальный SOCKS5 (fail-closed)
 # ----------------------------------------------------------------------------
@@ -1534,7 +1626,7 @@ warp_fetch_reserved(){
       -H "@$hf" \
       -H 'User-Agent: 1.1.1.1/6.38.9-5641 (Android 16.0.0)' \
       -H 'CF-Client-Version: a-6.38.9-5641' \
-      "https://api.cloudflareclient.com/v0a5641/reg/$dev"); then
+      "https://$WGCF_API_HOST/v0a5641/reg/$dev"); then
     rm -f "$hf"
     err "Cloudflare API (GET /v0a5641/reg) недоступен — reserved не получен"
     return 1
@@ -1641,21 +1733,23 @@ warp_setup(){
     install_wgcf_bin || return 1
     install_xray_bin || return 1
   fi
+  # Use a locally built wgcf with the reachable Cloudflare API hostname.
+  install_wgcf_api_compat || return 1
   if [ "$force" = "force" ] && warp_registered; then
     rm -f "$WARP_DIR/wgcf-account.toml" "$WARP_DIR/wgcf-profile.conf"
     warn "Предыдущая регистрация удалена"
   fi
   if ! warp_registered; then
-    info "Регистрирую устройство в Cloudflare WARP (wgcf)..."
+    info "Регистрирую устройство в Cloudflare WARP (wgcf через $WGCF_API_HOST)..."
     # --config задаёт файл аккаунта; у register нет флага -p.
-    if ! "$WGCF_BIN" --config "$WARP_DIR/wgcf-account.toml" register --accept-tos; then
+    if ! "$WGCF_API_BIN" --config "$WARP_DIR/wgcf-account.toml" register --accept-tos; then
       err "wgcf register не прошёл (Cloudflare мог отклонить регистрацию — попробуй позже)"
       return 1
     fi
   else
     info "Использую существующую регистрацию wgcf"
   fi
-  if ! "$WGCF_BIN" --config "$WARP_DIR/wgcf-account.toml" generate -p "$WARP_DIR/wgcf-profile.conf"; then
+  if ! "$WGCF_API_BIN" --config "$WARP_DIR/wgcf-account.toml" generate -p "$WARP_DIR/wgcf-profile.conf"; then
     err "wgcf generate не прошёл"
     return 1
   fi
@@ -1696,6 +1790,7 @@ warp_status(){
   echo -e "  ${B}СТАТУС WARP (wgcf + Xray WireGuard)${R}"
   line
   echo "  Бинарники   : wgcf=$([ -x "$WGCF_BIN" ] && echo ok || echo нет)  xray=$([ -x "$XRAY_BIN" ] && echo ok || echo нет)"
+  echo "  API         : https://$WGCF_API_HOST"
   echo "  Регистрация : $(warp_registered && echo 'есть (wgcf-profile.conf)' || echo 'нет')"
   local st
   st=$(systemctl is-active xray-warp 2>/dev/null || true)
