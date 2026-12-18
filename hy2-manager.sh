@@ -2487,13 +2487,16 @@ do_install(){
   # --- TLS ---
   echo
   echo "  Тип TLS:"
-  echo "    1) Домен + Let's Encrypt (рекомендуется; порт 80/tcp должен быть свободен)"
-  echo "    2) Самоподписанный сертификат (по IP, ссылки с pinSHA256)"
+  echo "    1) Let's Encrypt (ввести собственный домен; нужен свободный TCP/80)"
+  echo "    2) Самоподписанный сертификат (по IP, ссылки с pinSHA256; вариант по умолчанию)"
   local tls_choice dom email acheck
-  read -r -p "  Выбор [1]: " tls_choice || tls_choice=1
-  if [ "${tls_choice:-1}" = "1" ]; then
-    read -r -p "  Домен [mediaboxv1.duckdns.org]: " dom || dom=""
-    dom="${dom:-mediaboxv1.duckdns.org}"
+  read -r -p "  Выбор [2]: " tls_choice || tls_choice=2
+  if [ "${tls_choice:-2}" = "1" ]; then
+    read -r -p "  Собственный домен для Let's Encrypt (обязательно, без значения по умолчанию): " dom || dom=""
+    if [ -z "$dom" ]; then
+      err "Домен не введён. Повтори установку и выбери TLS 2 либо укажи собственный домен."
+      return 1
+    fi
     acheck=$(check_dns_a "$dom" "$pub_ip")
     read -r a_status a_msg <<< "$(echo "$acheck" | head -n1 | cut -d'|' -f1) $(echo "$acheck" | head -n1 | cut -d'|' -f2-)"
     if [ "$a_status" != "OK" ]; then
