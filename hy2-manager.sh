@@ -1553,7 +1553,7 @@ install_wgcf_api_compat(){
       "https://github.com/ViRb3/wgcf/archive/$WGCF_SOURCE_COMMIT.tar.gz"; do
       rm -f "$build_dir/$source_archive"
       if curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-          --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 \
+          --connect-timeout 15 --max-time 180 --retry 2 --retry-all-errors --retry-delay 2 \
           --output "$build_dir/$source_archive" "$source_url" \
           && tar -tzf "$build_dir/$source_archive" >/dev/null 2>&1; then
         source_ok=1
@@ -1578,7 +1578,7 @@ install_wgcf_api_compat(){
       source_list="$build_dir/wgcf-source-files.txt"
       mkdir -p "$src_dir"
       if ! curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-          --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 \
+          --connect-timeout 15 --max-time 60 --retry 2 --retry-all-errors --retry-delay 2 \
           --output "$tree_json" \
           "https://api.github.com/repos/ViRb3/wgcf/git/trees/$WGCF_SOURCE_COMMIT?recursive=1"; then
         echo "Не удалось получить список файлов wgcf через GitHub API" >&2
@@ -1606,7 +1606,7 @@ PY
         [ -n "$rel" ] || continue
         mkdir -p "$src_dir/$(dirname "$rel")"
         if ! curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-            --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 1 \
+            --connect-timeout 15 --max-time 60 --retry 2 --retry-all-errors --retry-delay 1 \
             --output "$src_dir/$rel" \
             "https://raw.githubusercontent.com/ViRb3/wgcf/$WGCF_SOURCE_COMMIT/$rel"; then
           echo "Не удалось скачать исходник wgcf: $rel" >&2
