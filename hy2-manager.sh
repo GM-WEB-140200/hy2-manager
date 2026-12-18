@@ -2870,10 +2870,10 @@ selftest(){
   # 2. wgcf fields: TAB parsing must preserve spaces inside the Address list
   local test_priv test_peer test_addr test_ep
   IFS=$'\t' read -r test_priv test_peer test_addr test_ep < <(
-    printf 'private\tpublic\t172.16.0.2/32, 2606:4700::1/128\t162.159.192.1:2408\\n'
+    printf 'private\tpublic\t172.16.0.2/32, 2606:4700::1/128\t162.159.192.1:2408\n'
   )
-  if [ "$test_priv" = "private" ] && [ "$test_peer" = "public" ] \\
-     && [ "$test_addr" = "172.16.0.2/32, 2606:4700::1/128" ] \\
+  if [ "$test_priv" = "private" ] && [ "$test_peer" = "public" ] \
+     && [ "$test_addr" = "172.16.0.2/32, 2606:4700::1/128" ] \
      && [ "$test_ep" = "162.159.192.1:2408" ]; then
     res PASS "wgcf: список Address не сдвигает IPv4 endpoint"
   else
