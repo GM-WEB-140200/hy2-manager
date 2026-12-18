@@ -1596,7 +1596,7 @@ paths = sorted(
 )
 if "cloudflare/api.go" not in paths or "go.mod" not in paths or "go.sum" not in paths:
     raise SystemExit("В дереве wgcf отсутствуют обязательные исходники")
-pathlib.Path(sys.argv[2]).write_text("\\n".join(paths) + "\\n", encoding="utf-8")
+pathlib.Path(sys.argv[2]).write_text("\n".join(paths) + "\n", encoding="utf-8")
 PY
       then
         echo "Не удалось разобрать дерево исходников wgcf" >&2
