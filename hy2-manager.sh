@@ -873,16 +873,13 @@ extract_py(){
 }
 
 py(){
-  if [ -f "$PY_FILE" ]; then
-    python3 "$PY_FILE" "$@"
-  else
-    local tmp rc=0
-    tmp=$(mktemp)
-    extract_py "$tmp"
-    python3 "$tmp" "$@" || rc=$?
-    rm -f "$tmp"
-    return "$rc"
+  # The embedded helper is installed separately. Refresh it whenever this
+  # manager script was updated, otherwise commands could keep running stale
+  # Python code after a shell-script-only upgrade.
+  if [ ! -f "$PY_FILE" ] || [ "$SELF_PATH" -nt "$PY_FILE" ]; then
+    extract_py "$PY_FILE"
   fi
+  python3 "$PY_FILE" "$@"
 }
 
 # ----------------------------------------------------------------------------
