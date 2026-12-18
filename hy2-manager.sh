@@ -1542,14 +1542,80 @@ install_wgcf_api_compat(){
     go_root="$build_dir/go-root/go"
     go_bin="$go_root/bin/go"
 
-    curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-      --retry 2 --retry-delay 2 \
-      --output "$build_dir/$source_archive" \
-      "https://github.com/ViRb3/wgcf/archive/$WGCF_SOURCE_COMMIT.tar.gz"
-    mkdir "$build_dir/src"
-    tar -xzf "$build_dir/$source_archive" -C "$build_dir/src"
-    src_dir=$(find "$build_dir/src" -mindepth 1 -maxdepth 1 -type d -name 'wgcf-*' -print -quit)
-    [ -n "$src_dir" ] || { echo "Не найден каталог исходников wgcf" >&2; exit 1; }
+    # GitHub archive hosts can be reset by some VPS networks. Try the API
+    # tarball endpoint first, then codeload, then the classic archive URL.
+    # A failed curl must stop this attempt explicitly: this subshell is called
+    # from an if-condition, where Bash may suppress errexit.
+    local source_ok=0 source_url tree_json source_list rel
+    for source_url in \
+      "https://api.github.com/repos/ViRb3/wgcf/tarball/$WGCF_SOURCE_COMMIT" \
+      "https://codeload.github.com/ViRb3/wgcf/tar.gz/$WGCF_SOURCE_COMMIT" \
+      "https://github.com/ViRb3/wgcf/archive/$WGCF_SOURCE_COMMIT.tar.gz"; do
+      rm -f "$build_dir/$source_archive"
+      if curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+          --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 \
+          --output "$build_dir/$source_archive" "$source_url" \
+          && tar -tzf "$build_dir/$source_archive" >/dev/null 2>&1; then
+        source_ok=1
+        break
+      fi
+      warn "Не удалось получить архив wgcf: $source_url"
+    done
+
+    if [ "$source_ok" -eq 1 ]; then
+      mkdir "$build_dir/src"
+      tar -xzf "$build_dir/$source_archive" -C "$build_dir/src" || {
+        echo "Не удалось распаковать архив исходников wgcf" >&2
+        exit 1
+      }
+      src_dir=$(find "$build_dir/src" -mindepth 1 -type f -name go.mod -printf '%h\n' -quit)
+    else
+      # Last-resort path: the raw.githubusercontent.com host is also used to
+      # fetch this manager. Reconstruct the pinned Go source tree from raw files.
+      info "Архивы GitHub недоступны; загружаю исходники по raw.githubusercontent.com..."
+      src_dir="$build_dir/src/wgcf"
+      tree_json="$build_dir/wgcf-tree.json"
+      source_list="$build_dir/wgcf-source-files.txt"
+      mkdir -p "$src_dir"
+      if ! curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+          --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 2 \
+          --output "$tree_json" \
+          "https://api.github.com/repos/ViRb3/wgcf/git/trees/$WGCF_SOURCE_COMMIT?recursive=1"; then
+        echo "Не удалось получить список файлов wgcf через GitHub API" >&2
+        exit 1
+      fi
+      if ! python3 - "$tree_json" "$source_list" <<'PY'
+import json, pathlib, sys
+data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if data.get("sha") != "de6bba7147dc965a1b8e4de113a709750697ccea":
+    raise SystemExit("GitHub вернул дерево не того commit wgcf")
+paths = sorted(
+    item["path"] for item in data.get("tree", [])
+    if item.get("type") == "blob"
+    and (item["path"].endswith(".go") or item["path"] in ("go.mod", "go.sum"))
+)
+if "cloudflare/api.go" not in paths or "go.mod" not in paths or "go.sum" not in paths:
+    raise SystemExit("В дереве wgcf отсутствуют обязательные исходники")
+pathlib.Path(sys.argv[2]).write_text("\\n".join(paths) + "\\n", encoding="utf-8")
+PY
+      then
+        echo "Не удалось разобрать дерево исходников wgcf" >&2
+        exit 1
+      fi
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        mkdir -p "$src_dir/$(dirname "$rel")"
+        if ! curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 60 --retry 2 --retry-delay 1 \
+            --output "$src_dir/$rel" \
+            "https://raw.githubusercontent.com/ViRb3/wgcf/$WGCF_SOURCE_COMMIT/$rel"; then
+          echo "Не удалось скачать исходник wgcf: $rel" >&2
+          exit 1
+        fi
+      done < "$source_list"
+    fi
+    [ -n "$src_dir" ] && [ -f "$src_dir/go.mod" ] && [ -f "$src_dir/cloudflare/api.go" ] \
+      || { echo "Не найден полный каталог исходников wgcf" >&2; exit 1; }
 
     python3 - "$src_dir/cloudflare/api.go" "$WGCF_API_HOST" <<'PY'
 import pathlib, sys
