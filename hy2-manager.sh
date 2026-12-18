@@ -116,6 +116,7 @@ JSON является подмножеством YAML, поэтому Hysteria 2
 """
 
 import base64
+import io
 import ipaddress
 import json
 import os
@@ -540,6 +541,10 @@ def selftest():
         ("hysteria2://secretpw@example.com:443/?sni=example.com",
          {"ok": True, "host": "example.com", "port": 443, "username": None,
           "password": "secretpw", "sni": "example.com"}),
+        # userpass URI обязана содержать username:password
+        ("hysteria2://alice:secretpw@example.com:443/?sni=example.com",
+         {"ok": True, "host": "example.com", "port": 443, "username": "alice",
+          "password": "secretpw", "sni": "example.com"}),
         ("hy2://u%40mail.tv:p%40ss%3Aword@198.51.100.7:8443/?insecure=1#my-node",
          {"ok": True, "host": "198.51.100.7", "port": 8443,
           "username": "u@mail.tv", "password": "p@ss:word", "insecure": True,
@@ -614,13 +619,15 @@ def selftest():
     with tempfile.TemporaryDirectory() as td:
         upath = os.path.join(td, "u.uri")
         with open(upath, "w", encoding="utf-8") as tf:
-            tf.write("hysteria2://pw@[2001:0DB8::1]:9993/?sni=a.b&obfs=gecko&obfs-password=gp")
+            tf.write("hysteria2://alice:pw@[2001:0DB8::1]:9993/?sni=a.b&obfs=gecko&obfs-password=gp")
         outp = os.path.join(td, "c.json")
         try:
             gen_client_from_uri({"out": outp, "uri_file": upath,
                                  "socks_listen": "127.0.0.1:1080"})
             cfg = json.load(open(outp, encoding="utf-8"))
             bad = []
+            if cfg.get("auth") != "alice:pw":
+                bad.append("auth=%r (expected username:password)" % cfg.get("auth"))
             if cfg.get("server") != "[2001:db8::1]:9993":
                 bad.append("server=%r" % cfg.get("server"))
             if cfg.get("obfs", {}).get("type") != "gecko":
@@ -637,7 +644,29 @@ def selftest():
                 passed += 1
         except Exception as e:
             failed += 1
-            print("FAIL  gen_client_from_uri(IPv6/gecko): %s" % e)
+            print("FAIL  gen_client_from_uri(IPv6/gecko/userpass): %s" % e)
+
+    # Внутренний check_route использует тот же формат auth username:password.
+    with tempfile.TemporaryDirectory() as td:
+        outp = os.path.join(td, "user-client.json")
+        old_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO("alice:secretpw")
+            gen_client_from_user({
+                "out": outp, "server": "example.com:443", "sni": "example.com",
+                "insecure": "0", "pin": "", "socks_listen": "127.0.0.1:19080",
+            })
+            cfg = json.load(open(outp, encoding="utf-8"))
+            if cfg.get("auth") != "alice:secretpw":
+                failed += 1
+                print("FAIL  gen_client_from_user auth=%r" % cfg.get("auth"))
+            else:
+                passed += 1
+        except Exception as e:
+            failed += 1
+            print("FAIL  gen_client_from_user(userpass): %s" % e)
+        finally:
+            sys.stdin = old_stdin
 
     # gen_xray: reserved попадает в конфиг; outbound единственный (fail-closed);
     # remoteDNS внутри WireGuard outbound (settings.remoteDNS, поле Xray);
@@ -1944,7 +1973,9 @@ check_route(){
     # insecure=1 ОБЯЗАТЕЛЬНО вместе с pinSHA256 (не голый insecure)
     sni="$SNI"; insecure=1; pin=$(cert_pin_b64 || true)
   fi
-  if ! printf '%s' "$pass" | py genclient-from-user \
+  # Server auth is type=userpass: the client must send "username:password",
+  # not the password alone. Send it through stdin, never argv/ps.
+  if ! printf '%s:%s' "$u" "$pass" | py genclient-from-user \
       --out "$cfg" --server "$srvhost" --sni "$sni" \
       --insecure "$insecure" --pin "$pin" \
       --socks_listen "127.0.0.1:$cli_port"; then
@@ -2044,7 +2075,7 @@ build_uri(){
   [ -n "$host" ] || host="$DOMAIN"
   [ -n "$host" ] || { err "не задан SERVER_HOST/DOMAIN — пройди установку (меню 1)"; return 1; }
   local auth
-  auth=$(ue "$pass")
+  auth="$(ue "$name"):$(ue "$pass")"
   if [ "$TLS_MODE" = "acme" ]; then
     sni="$DOMAIN"
   else
