@@ -1664,10 +1664,10 @@ warp_apply_profile(){
   fi
   # Address values contain a comma followed by a space. Use TAB separators;
   # plain shell whitespace splitting shifts the endpoint into the address field.
-  IFS=$'\\t' read -r w_priv w_peers w_addr w_ep < <(python3 -c '
+  IFS=$'\t' read -r w_priv w_peers w_addr w_ep < <(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
-print("%s\\t%s\\t%s\\t%s" % (
+print("%s\t%s\t%s\t%s" % (
     d["private_key"], d["peer_public_key"],
     ",".join(d["addresses"]), d["endpoint_ipv4"]))
 ' "$tmp")
@@ -2869,8 +2869,8 @@ selftest(){
 
   # 2. wgcf fields: TAB parsing must preserve spaces inside the Address list
   local test_priv test_peer test_addr test_ep
-  IFS=$'\\t' read -r test_priv test_peer test_addr test_ep < <(
-    printf 'private\\tpublic\\t172.16.0.2/32, 2606:4700::1/128\\t162.159.192.1:2408\\n'
+  IFS=$'\t' read -r test_priv test_peer test_addr test_ep < <(
+    printf 'private\tpublic\t172.16.0.2/32, 2606:4700::1/128\t162.159.192.1:2408\\n'
   )
   if [ "$test_priv" = "private" ] && [ "$test_peer" = "public" ] \\
      && [ "$test_addr" = "172.16.0.2/32, 2606:4700::1/128" ] \\
