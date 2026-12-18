@@ -1647,14 +1647,15 @@ warp_setup(){
   fi
   if ! warp_registered; then
     info "Регистрирую устройство в Cloudflare WARP (wgcf)..."
-    if ! "$WGCF_BIN" register --accept-tos -p "$WARP_DIR/wgcf-account.toml"; then
+    # --config задаёт файл аккаунта; у register нет флага -p.
+    if ! "$WGCF_BIN" --config "$WARP_DIR/wgcf-account.toml" register --accept-tos; then
       err "wgcf register не прошёл (Cloudflare мог отклонить регистрацию — попробуй позже)"
       return 1
     fi
   else
     info "Использую существующую регистрацию wgcf"
   fi
-  if ! "$WGCF_BIN" generate -p "$WARP_DIR/wgcf-profile.conf"; then
+  if ! "$WGCF_BIN" --config "$WARP_DIR/wgcf-account.toml" generate -p "$WARP_DIR/wgcf-profile.conf"; then
     err "wgcf generate не прошёл"
     return 1
   fi
