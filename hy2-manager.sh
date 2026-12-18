@@ -1662,11 +1662,14 @@ warp_apply_profile(){
   if ! py wgcf-parse "$WARP_DIR/wgcf-profile.conf" > "$tmp"; then
     rm -f "$tmp"; err "Не удалось разобрать wgcf-профиль"; return 1
   fi
-  read -r w_priv w_peers w_addr w_ep < <(python3 -c '
+  # Address values contain a comma followed by a space. Use TAB separators;
+  # plain shell whitespace splitting shifts the endpoint into the address field.
+  IFS=$'\\t' read -r w_priv w_peers w_addr w_ep < <(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
-print(d["private_key"], d["peer_public_key"],
-      ",".join(d["addresses"]), d["endpoint_ipv4"])
+print("%s\\t%s\\t%s\\t%s" % (
+    d["private_key"], d["peer_public_key"],
+    ",".join(d["addresses"]), d["endpoint_ipv4"]))
 ' "$tmp")
   rm -f "$tmp"
   if [ -z "$w_ep" ] || [ "$w_ep" = "None" ]; then
@@ -2864,7 +2867,20 @@ selftest(){
   else res FAIL "bash -n: $(cat /tmp/hy2-st-bashn)"; fi
   rm -f /tmp/hy2-st-bashn
 
-  # 2. shellcheck (если установлен)
+  # 2. wgcf fields: TAB parsing must preserve spaces inside the Address list
+  local test_priv test_peer test_addr test_ep
+  IFS=$'\\t' read -r test_priv test_peer test_addr test_ep < <(
+    printf 'private\\tpublic\\t172.16.0.2/32, 2606:4700::1/128\\t162.159.192.1:2408\\n'
+  )
+  if [ "$test_priv" = "private" ] && [ "$test_peer" = "public" ] \\
+     && [ "$test_addr" = "172.16.0.2/32, 2606:4700::1/128" ] \\
+     && [ "$test_ep" = "162.159.192.1:2408" ]; then
+    res PASS "wgcf: список Address не сдвигает IPv4 endpoint"
+  else
+    res FAIL "wgcf: неверное разбиение полей профиля"
+  fi
+
+  # 3. shellcheck (если установлен)
   if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning "$SELF_PATH" >/tmp/hy2-st-sc 2>&1; then
       res PASS "shellcheck (уровень warning)"
