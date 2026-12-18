@@ -422,7 +422,9 @@ def gen_xray(spec):
     т.к. DNS обрабатывается самим outbound'ом, а не встроенным DNS Xray."""
     wg_settings = {
         "secretKey": spec["private_key"],
-        "address": [a for a in str(spec["addresses"]).split(",") if a],
+        # wgcf formats IPv4/IPv6 addresses as comma+space separated values.
+        # Strip each prefix: Xray's netip.ParsePrefix rejects leading spaces.
+        "address": [a.strip() for a in str(spec["addresses"]).split(",") if a.strip()],
         "peers": [{
             "publicKey": spec["peer_public_key"],
             "endpoint": spec["endpoint"],
@@ -682,12 +684,17 @@ def selftest():
     with tempfile.TemporaryDirectory() as td:
         outp = os.path.join(td, "x.json")
         try:
-            gen_xray({"out": outp, "private_key": "k", "addresses": "172.16.0.2/32,fd00::2/128",
+            gen_xray({"out": outp, "private_key": "k",
+                      "addresses": "172.16.0.2/32, 2606:4700:110:826f::c933/128",
                       "peer_public_key": "p", "endpoint": "162.159.192.1:2408",
                       "socks_port": "10808", "reserved": "3,17,99"})
             x = json.load(open(outp, encoding="utf-8"))
             bad = []
             ob = x.get("outbounds", [])
+            if ob and ob[0].get("settings", {}).get("address") != [
+                    "172.16.0.2/32", "2606:4700:110:826f::c933/128"]:
+                bad.append("address prefixes not normalized: %r" %
+                           ob[0].get("settings", {}).get("address"))
             if len(ob) != 1 or ob[0].get("protocol") != "wireguard":
                 bad.append("outbounds=%r" % [o.get("protocol") for o in ob])
             if ob and ob[0].get("settings", {}).get("reserved") != [3, 17, 99]:
