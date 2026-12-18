@@ -1613,8 +1613,20 @@ warp_fetch_reserved(){
   # Без reserved Cloudflare часто отбрасывает пакеты WARP-туннеля.
   local acc="$WARP_DIR/wgcf-account.toml" dev tok out cid
   [ -f "$acc" ] || { err "Нет $acc — сначала регистрация wgcf"; return 1; }
-  dev=$(sed -n 's/^device_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$acc" | head -n1)
-  tok=$(sed -n 's/^access_token[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$acc" | head -n1)
+  # wgcf writes valid TOML strings using single quotes. Parse TOML instead
+  # of assuming a particular quote style; never print or pass the token in argv.
+  local account_fields
+  account_fields=$(python3 - "$acc" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    data = tomllib.load(f)
+print(data.get("device_id", ""))
+print(data.get("access_token", ""))
+PY
+  ) || { err "Не удалось прочитать wgcf-account.toml"; return 1; }
+  dev=$(printf '%s\n' "$account_fields" | sed -n '1p')
+  tok=$(printf '%s\n' "$account_fields" | sed -n '2p')
+  unset account_fields
   [ -n "$dev" ] && [ -n "$tok" ] || { err "wgcf-account.toml не содержит device_id/access_token"; return 1; }
   # токен доступа — в заголовочном файле с правами 600, НЕ в argv
   # (argv виден всем через ps)
